@@ -7,7 +7,7 @@ import { createDemoDeck } from "./demo/createDemoDeck.ts";
 import { IR_VERSION, validateIR, type DeckIR, type Slide } from "./ir/index.ts";
 import { renderHtmlDocument } from "./runtime/index.ts";
 import { createLossReport, scoreConversion, type ConversionLossReport } from "./report/index.ts";
-import { comparePngFiles } from "./report/fidelity.ts";
+import { comparePngFiles, readPngFile, type RgbaImage } from "./report/fidelity.ts";
 import { exportIrToPptx, parsePptxToIr } from "./pptx/index.ts";
 import {
   exportIrToKeynote,
@@ -1878,7 +1878,7 @@ async function createSegmentPosters(commands: SplitVideoSegmentsResult["commands
 
 async function createSegmentPoster(videoPath: string, durationMs: number, outputDir: string, id: string): Promise<string | undefined> {
   const sampleMs = finalFrameSampleMs(durationMs);
-  return createSegmentPosterAt(videoPath, sampleMs, outputDir, `${id}-poster`);
+  return (await createValidSegmentPosterAt(videoPath, [sampleMs, ...fallbackPosterSampleTimes(durationMs, "end")], outputDir, `${id}-poster`))?.imagePath;
 }
 
 function finalFrameSampleMs(durationMs: number): number {
@@ -1912,24 +1912,36 @@ async function createHybridBoundaryFrames(commands: SplitVideoSegmentsResult["co
   await mkdir(outputDir, { recursive: true });
   for (const command of commands) {
     const segmentFrames: HybridSegmentFrames = {};
-    const startImagePath = await createSegmentPosterAt(command.outputPath, 0, outputDir, `${command.segment.id}-hybrid-start`);
+    const startSample = await createValidSegmentPosterAt(
+      command.outputPath,
+      [0, ...fallbackPosterSampleTimes(command.segment.durationMs, "start")],
+      outputDir,
+      `${command.segment.id}-hybrid-start`
+    );
+    const startImagePath = startSample?.imagePath;
     if (startImagePath) {
       segmentFrames.start = {
         id: `${command.segment.id}-hybrid-start`,
         imagePath: startImagePath,
         segment: command.segment,
-        sampleMs: 0,
+        sampleMs: startSample.sampleMs,
         role: "start"
       };
     }
     const endSampleMs = finalFrameSampleMs(command.segment.durationMs);
-    const endImagePath = await createSegmentPosterAt(command.outputPath, endSampleMs, outputDir, `${command.segment.id}-hybrid-end`);
+    const endSample = await createValidSegmentPosterAt(
+      command.outputPath,
+      [endSampleMs, ...fallbackPosterSampleTimes(command.segment.durationMs, "end")],
+      outputDir,
+      `${command.segment.id}-hybrid-end`
+    );
+    const endImagePath = endSample?.imagePath;
     if (endImagePath) {
       segmentFrames.end = {
         id: `${command.segment.id}-hybrid-end`,
         imagePath: endImagePath,
         segment: command.segment,
-        sampleMs: endSampleMs,
+        sampleMs: endSample.sampleMs,
         role: "end"
       };
     }
@@ -2306,6 +2318,99 @@ async function createSegmentPosterAt(videoPath: string, sampleMs: number, output
     // Static step extraction is best-effort; keep the rest of the bundle usable.
   }
   return undefined;
+}
+
+async function createValidSegmentPosterAt(
+  videoPath: string,
+  sampleTimesMs: number[],
+  outputDir: string,
+  id: string
+): Promise<{ imagePath: string; sampleMs: number } | undefined> {
+  for (const sampleMs of uniquePosterSampleTimes(sampleTimesMs)) {
+    const imagePath = await createSegmentPosterAt(videoPath, sampleMs, outputDir, `${id}-${sampleMs}ms`);
+    if (!imagePath) {
+      continue;
+    }
+    const quality = await inspectPosterFrameQuality(imagePath);
+    if (!quality.blank) {
+      return { imagePath, sampleMs };
+    }
+  }
+  return undefined;
+}
+
+function fallbackPosterSampleTimes(durationMs: number, role: "start" | "end"): number[] {
+  const duration = Math.max(1, Math.round(durationMs));
+  const end = finalFrameSampleMs(duration);
+  const startSamples = [120, 250, 500, 800, 1200, Math.round(duration * 0.25), Math.round(duration * 0.5), end];
+  const endSamples = [
+    end,
+    Math.max(0, end - 120),
+    Math.max(0, end - 250),
+    Math.max(0, end - 500),
+    Math.max(0, end - 800),
+    Math.round(duration * 0.75),
+    Math.round(duration * 0.5),
+    0
+  ];
+  return (role === "start" ? startSamples : endSamples)
+    .map((timeMs) => Math.max(0, Math.min(duration - 1, Math.round(timeMs))))
+    .filter((timeMs) => Number.isFinite(timeMs));
+}
+
+function uniquePosterSampleTimes(timesMs: number[]): number[] {
+  return Array.from(new Set(timesMs.map((timeMs) => Math.max(0, Math.round(timeMs))).filter((timeMs) => Number.isFinite(timeMs))));
+}
+
+async function inspectPosterFrameQuality(imagePath: string): Promise<{ blank: boolean; variance: number; channelSpread: number; brightness: number }> {
+  try {
+    return inspectRgbaFrameQuality(await readPngFile(imagePath));
+  } catch {
+    return { blank: false, variance: Number.POSITIVE_INFINITY, channelSpread: Number.POSITIVE_INFINITY, brightness: 0 };
+  }
+}
+
+function inspectRgbaFrameQuality(image: RgbaImage): { blank: boolean; variance: number; channelSpread: number; brightness: number } {
+  const strideX = Math.max(1, Math.floor(image.width / 96));
+  const strideY = Math.max(1, Math.floor(image.height / 54));
+  let count = 0;
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let sumL = 0;
+  let sumL2 = 0;
+  for (let y = 0; y < image.height; y += strideY) {
+    for (let x = 0; x < image.width; x += strideX) {
+      const offset = (y * image.width + x) * 4;
+      const r = Number(image.data[offset] ?? 0);
+      const g = Number(image.data[offset + 1] ?? 0);
+      const b = Number(image.data[offset + 2] ?? 0);
+      const luma = (r + g + b) / 3;
+      count += 1;
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      sumL += luma;
+      sumL2 += luma * luma;
+    }
+  }
+  const safeCount = Math.max(1, count);
+  const meanR = sumR / safeCount;
+  const meanG = sumG / safeCount;
+  const meanB = sumB / safeCount;
+  const brightness = sumL / safeCount;
+  const variance = Math.max(0, sumL2 / safeCount - brightness * brightness);
+  const channelSpread = Math.max(meanR, meanG, meanB) - Math.min(meanR, meanG, meanB);
+  return {
+    blank: variance < 4 && channelSpread < 5 && brightness > 70 && brightness < 245,
+    variance: roundPosterMetric(variance),
+    channelSpread: roundPosterMetric(channelSpread),
+    brightness: roundPosterMetric(brightness)
+  };
+}
+
+function roundPosterMetric(value: number): number {
+  return Number(value.toFixed(3));
 }
 
 async function dedupeStaticFrames(frames: StaticStepFrame[]): Promise<StaticStepFrame[]> {
