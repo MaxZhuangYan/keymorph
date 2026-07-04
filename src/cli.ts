@@ -1,4 +1,4 @@
-import { copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,6 +11,7 @@ import { comparePngFiles } from "./report/fidelity.ts";
 import { exportIrToPptx, parsePptxToIr } from "./pptx/index.ts";
 import {
   exportIrToKeynote,
+  exportKeynoteBuildStageImages,
   exportKeynoteToHtml,
   exportKeynoteToMovie,
   materializeNativeKeynoteAssetFiles,
@@ -20,6 +21,7 @@ import {
 } from "./keynote/index.ts";
 import {
   captureVideoFrames,
+  createStageAnchorReport,
   createVideoExportPlan,
   createSegmentPlan,
   createVideoFrameFidelityReport,
@@ -33,6 +35,8 @@ import {
   type VideoExportOptions,
   type VideoFrameFidelityReport,
   type VideoExportPlan,
+  type StageAnchorFrame,
+  type StageAnchorReport,
   type SplitVideoSegmentsOptions,
   type SplitVideoSegmentsResult,
   type VideoSegmentPlanEntry,
@@ -49,6 +53,7 @@ export interface ProductBundleOptions {
   keynoteBridgeExport?: (keynotePath: string, pptxPath: string, options: KeynoteAutomationOptions) => Promise<void>;
   keynoteHtmlExport?: (keynotePath: string, outputDir: string, options: KeynoteAutomationOptions) => Promise<void>;
   keynoteMovieExport?: (keynotePath: string, moviePath: string, options: KeynoteAutomationOptions) => Promise<void>;
+  keynoteBuildStageImageExport?: (keynotePath: string, outputDir: string, options: KeynoteAutomationOptions & { width?: number; height?: number }) => Promise<void>;
   segmentVideoSplit?: (
     inputMoviePath: string,
     segments: VideoSegmentPlanEntry[],
@@ -56,6 +61,18 @@ export interface ProductBundleOptions {
     options: SplitVideoSegmentsOptions
   ) => Promise<SplitVideoSegmentsResult>;
   segmentPosterCreate?: (videoPath: string, durationMs: number, outputDir: string, id: string) => Promise<string | string[] | undefined>;
+  stageAnchorFrameExport?: (
+    deck: DeckIR,
+    inputMoviePath: string,
+    framesDir: string,
+    options: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath">,
+    extractFrame?: ProductBundleOptions["stageAnchorFrameExtractor"],
+    candidateFrames?: StageAnchorFrame[]
+  ) => Promise<StageAnchorFrame[]>;
+  stageAnchorFrameExtractor?: (inputMoviePath: string, frame: StageAnchorFrame, outputDir: string) => Promise<string | undefined>;
+  stageAnchorFps?: number;
+  stageAnchorPassThreshold?: number;
+  buildStageImageScale?: number;
   video?: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath">;
 }
 
@@ -150,6 +167,7 @@ export interface ProductBundlePaths {
   keynoteHtmlDir: string;
   keynoteHtmlIndex: string;
   keynoteMovie: string;
+  keynoteBuildStagesDir: string;
   segmentsDir: string;
   segmentPlan: string;
   segmentPostersDir: string;
@@ -158,6 +176,9 @@ export interface ProductBundlePaths {
   segmentedPptx: string;
   staticStepsPptx: string;
   hybridPptx: string;
+  anchoredHybridPptx: string;
+  stageAnchorReport: string;
+  productQa: string;
   lossReport: string;
   manifest: string;
   videoPlan: string;
@@ -167,6 +188,7 @@ export interface ProductBundlePaths {
   framesLatest: string;
   frameFidelity: string;
   frameDiffs: string;
+  stageAnchorFrames: string;
   baselineStatus: string;
   baselineMovie: string;
   baselineFrames: string;
@@ -189,10 +211,15 @@ export interface ProductBundleManifest {
     irRuntimeHtml: string | null;
     keynoteHtml: string | null;
     keynoteMovie: string | null;
+    keynoteBuildStages: string | null;
     segmentPlan: string | null;
     segmentedPptx: string | null;
     staticStepsPptx: string | null;
     hybridPptx: string | null;
+    anchoredHybridPptx: string | null;
+    stageAnchorReport: string | null;
+    productQa: string;
+    recommendedPptx: string | null;
     nativeAssets: string | null;
     rebuiltPptx: string;
     lossReport: string;
@@ -220,6 +247,46 @@ export interface ProductBundleManifest {
   video: ProductVideoSummary;
   baseline: ProductBaselineSummary;
   keynote: ProductDeferredExportSummary;
+  productQa: ProductBundleQaReport;
+}
+
+export type ProductQaCandidateKind = "anchored-hybrid-pptx" | "hybrid-pptx" | "segmented-pptx" | "static-steps-pptx" | "rebuilt-pptx";
+
+export interface ProductQaCandidate {
+  kind: ProductQaCandidateKind;
+  artifact: string;
+  path: string;
+  exists: boolean;
+  score: number;
+  recommended: boolean;
+  slideCount: number | null;
+  mediaCount: number | null;
+  imageCount: number | null;
+  byteSize: number | null;
+  strengths: string[];
+  issues: string[];
+}
+
+export interface ProductBundleQaReport {
+  generatedAt: string;
+  status: "pass" | "warning" | "fail";
+  recommendedKind: ProductQaCandidateKind | null;
+  recommendedPptx: string | null;
+  message: string;
+  checks: {
+    sourceKind: ProductInputKind;
+    runtimeMode: ProductRuntimeSummary["mode"];
+    segmentCount: number;
+    buildStageImageCount: number;
+    denseStaticFrameCount: number;
+    hasKeynoteMovie: boolean;
+    hasKeynoteBuildStages: boolean;
+    hasStageAnchorReport: boolean;
+    hasHybridPptx: boolean;
+    hasAnchoredHybridPptx: boolean;
+    hasSegmentedPptx: boolean;
+  };
+  candidates: ProductQaCandidate[];
 }
 
 export interface ProductRuntimeSummary {
@@ -319,8 +386,14 @@ export interface ProductKeynoteExportReady {
 
 type ProductKeynoteExportResult = ProductKeynoteExportReady | ProductDeferredExportUnavailable;
 
+export interface ProductBundleQaRefreshResult {
+  reportPath: string;
+  report: ProductBundleQaReport;
+}
+
 export async function createProductBundle(inputPath: string, outputDir: string, options: ProductBundleOptions = {}): Promise<ProductBundleResult> {
   const resolvedInput = path.resolve(inputPath);
+  const videoOptions = await normalizeProductVideoOptions(options.video);
   const sourceName = sanitizeFileName(options.sourceName ?? path.basename(resolvedInput));
   const sourceKind = detectInputKind(sourceName);
   const jobId = options.jobId ?? createJobId(sourceName);
@@ -347,8 +420,8 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
 
   const materializedNativeAssetCount = sourceKind === "keynote" ? await materializeBundleNativeAssets(paths.source, deck, paths) : 0;
   const lossReport = createLossReport(deck.conversion ?? { status: "success", messages: [] });
-  const videoPlan = createVideoExportPlan(deck, options.video);
-  const videoDependencies = await describeVideoDependencies(options.video?.ffmpegPath);
+  const videoPlan = createVideoExportPlan(deck, videoOptions);
+  const videoDependencies = await describeVideoDependencies(videoOptions.ffmpegPath);
   const manifest = createBundleManifest({
     jobId,
     sourceName,
@@ -388,6 +461,23 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
   manifest.artifacts.keynoteHtml = runtime.keynoteHtmlPath;
   manifest.artifacts.keynoteMovie = runtime.moviePath;
   manifest.artifacts.renderVideo = runtime.mode === "keynote-movie" ? runtime.moviePath : manifest.artifacts.renderVideo;
+  const shouldExportBuildStages =
+    sourceKind === "keynote" &&
+    runtime.mode === "keynote-movie" &&
+    (!options.keynoteMovieExport || options.keynoteBuildStageImageExport);
+  const stageImagePaths =
+    shouldExportBuildStages
+      ? await prepareKeynoteBuildStageImages({
+          sourcePath: paths.source,
+          deck,
+          paths,
+          allowKeynoteAutomation: options.allowKeynoteAutomation,
+          keynoteAutomationTimeoutMs: options.keynoteAutomationTimeoutMs,
+          keynoteBuildStageImageExport: options.keynoteBuildStageImageExport,
+          scale: options.buildStageImageScale ?? 2
+        })
+      : [];
+  manifest.artifacts.keynoteBuildStages = stageImagePaths.length ? "keynote-build-stages" : null;
   await exportIrToPptx(deck, paths.rebuiltPptx);
   const segmented = await createSegmentedMoviePptx({
     deck,
@@ -396,12 +486,23 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
     runtime,
     splitVideo: options.segmentVideoSplit,
     createPoster: options.segmentPosterCreate,
-    splitOptions: { ffmpegPath: options.video?.ffmpegPath }
+    stageImagePaths,
+    exportStageAnchorFrames: options.stageAnchorFrameExport,
+    extractStageAnchorFrame: options.stageAnchorFrameExtractor,
+    stageAnchorOptions: {
+      fps: options.stageAnchorFps ?? videoOptions.fps,
+      scale: videoOptions.scale,
+      ffmpegPath: videoOptions.ffmpegPath,
+      passThreshold: options.stageAnchorPassThreshold
+    },
+    splitOptions: { ffmpegPath: videoOptions.ffmpegPath }
   });
   manifest.artifacts.segmentPlan = segmented.segmentPlanPath;
   manifest.artifacts.segmentedPptx = segmented.pptxPath;
   manifest.artifacts.staticStepsPptx = segmented.staticPptxPath;
   manifest.artifacts.hybridPptx = segmented.hybridPptxPath;
+  manifest.artifacts.anchoredHybridPptx = segmented.anchoredHybridPptxPath;
+  manifest.artifacts.stageAnchorReport = segmented.stageAnchorReportPath;
   if (segmented.pptxPath) {
     manifest.report.recommendedFixes = Array.from(
       new Set([
@@ -417,6 +518,9 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
     });
     await writeJson(paths.deckIr, deck);
   }
+  const productQa = await createProductBundleQaReport({ paths, manifest, createdAt });
+  manifest.productQa = productQa;
+  manifest.artifacts.recommendedPptx = productQa.recommendedPptx;
   await writeJson(paths.lossReport, lossReport);
   await writeJson(paths.videoPlan, {
     generatedAt: createdAt,
@@ -573,6 +677,26 @@ export async function exportProductBundleKeynote(
     }));
     return { status: "dependency-missing", message };
   }
+}
+
+export async function refreshProductBundleQa(jobDir: string): Promise<ProductBundleQaRefreshResult> {
+  const paths = createExistingBundlePaths(jobDir);
+  const manifest = await readJson<ProductBundleManifest>(paths.manifest);
+  const report = await createProductBundleQaReport({
+    paths,
+    manifest,
+    createdAt: new Date().toISOString()
+  });
+  await patchBundleManifest(paths.jobDir, (current) => ({
+    ...current,
+    artifacts: {
+      ...current.artifacts,
+      productQa: "product-qa.json",
+      recommendedPptx: report.recommendedPptx
+    },
+    productQa: report
+  }));
+  return { reportPath: paths.productQa, report };
 }
 
 export async function exportProductBundleVideo(
@@ -796,6 +920,8 @@ export function createProductApiResponse(bundle: ProductBundleResult, basePath: 
     runtimeMode: bundle.manifest.runtime.mode,
     runtimeFidelity: bundle.manifest.runtime.fidelity,
     runtimeMessage: bundle.manifest.runtime.message,
+    productQa: bundle.manifest.productQa,
+    recommendedPptx: bundle.manifest.artifacts.recommendedPptx ? `${base}/${bundle.manifest.artifacts.recommendedPptx}` : null,
     videoPlan: summarizeVideoPlan(bundle.videoPlan),
     videoDependencies: bundle.videoDependencies,
     videoEndpoint: `/api/jobs/${bundle.jobId}/video`,
@@ -809,9 +935,13 @@ export function createProductApiResponse(bundle: ProductBundleResult, basePath: 
       segmentedPptx: bundle.manifest.artifacts.segmentedPptx ? `${base}/${bundle.manifest.artifacts.segmentedPptx}` : null,
       staticStepsPptx: bundle.manifest.artifacts.staticStepsPptx ? `${base}/${bundle.manifest.artifacts.staticStepsPptx}` : null,
       hybridPptx: bundle.manifest.artifacts.hybridPptx ? `${base}/${bundle.manifest.artifacts.hybridPptx}` : null,
+      anchoredHybridPptx: bundle.manifest.artifacts.anchoredHybridPptx ? `${base}/${bundle.manifest.artifacts.anchoredHybridPptx}` : null,
+      stageAnchorReport: bundle.manifest.artifacts.stageAnchorReport ? `${base}/${bundle.manifest.artifacts.stageAnchorReport}` : null,
+      recommendedPptx: bundle.manifest.artifacts.recommendedPptx ? `${base}/${bundle.manifest.artifacts.recommendedPptx}` : null,
       key: null,
       report: `${base}/loss-report.json`,
       manifest: `${base}/manifest.json`,
+      productQa: `${base}/${bundle.manifest.artifacts.productQa}`,
       videoPlan: `${base}/video-plan.json`,
       videoStatus: `${base}/video-status.json`,
       video: bundle.manifest.artifacts.renderVideo ? `${base}/${bundle.manifest.artifacts.renderVideo}` : null,
@@ -1010,6 +1140,24 @@ async function main(): Promise<void> {
     case "bundle-keynote": {
       if (!input) throw new Error("Usage: bundle-keynote <job-dir> [--allow-keynote]");
       console.log(JSON.stringify(await exportProductBundleKeynote(input, { allowKeynoteAutomation: parseFlags(args)["allow-keynote"] === true }), null, 2));
+      return;
+    }
+    case "bundle-qa": {
+      if (!input) throw new Error("Usage: bundle-qa <job-dir>");
+      console.log(JSON.stringify(await refreshProductBundleQa(input), null, 2));
+      return;
+    }
+    case "stage-anchors": {
+      if (!input || !output || !args[0]) throw new Error("Usage: stage-anchors <stage-images-dir> <frames-dir> <output.report.json> [--fps N] [--threshold N] [--sample-width N] [--sample-height N] [--search-window-frames N]");
+      const flags = parseFlags(args.slice(1));
+      const report = await createStageAnchorsReportFromDirs(input, output, args[0], {
+        fps: parsePositiveNumber(flags.fps),
+        passThreshold: parsePositiveNumber(flags.threshold),
+        sampleWidth: parsePositiveNumber(flags["sample-width"]),
+        sampleHeight: parsePositiveNumber(flags["sample-height"]),
+        searchWindowFrames: parsePositiveInteger(flags["search-window-frames"])
+      });
+      console.log(JSON.stringify(report, null, 2));
       return;
     }
     case "bundle-video": {
@@ -1264,6 +1412,105 @@ async function materializeBundleNativeAssets(sourcePath: string, deck: DeckIR, p
   return materialized.length;
 }
 
+async function prepareKeynoteBuildStageImages(input: {
+  sourcePath: string;
+  deck: DeckIR;
+  paths: ProductBundlePaths;
+  allowKeynoteAutomation?: boolean;
+  keynoteAutomationTimeoutMs?: number;
+  keynoteBuildStageImageExport?: ProductBundleOptions["keynoteBuildStageImageExport"];
+  scale: number;
+}): Promise<string[]> {
+  try {
+    const scale = Number.isFinite(input.scale) && input.scale > 0 ? input.scale : 2;
+    const width = Math.max(1, Math.round(input.deck.deck.size.width * scale));
+    const height = Math.max(1, Math.round(input.deck.deck.size.height * scale));
+    await (input.keynoteBuildStageImageExport ?? exportKeynoteBuildStageImages)(input.sourcePath, input.paths.keynoteBuildStagesDir, {
+      allowAutomation: input.allowKeynoteAutomation,
+      automationTimeoutMs: input.keynoteAutomationTimeoutMs,
+      width,
+      height
+    });
+    const imagePaths = await listBuildStageImagePaths(input.paths.keynoteBuildStagesDir);
+    if (imagePaths.length > 0) {
+      input.deck.conversion?.messages.push({
+        severity: "info",
+        code: "keynote-build-stage-images",
+        message: `Exported ${imagePaths.length} high-resolution Keynote build-stage image(s) for hybrid PPTX hold states.`
+      });
+    }
+    return imagePaths;
+  } catch (error) {
+    input.deck.conversion?.messages.push({
+      severity: "warning",
+      code: "keynote-build-stage-images-unavailable",
+      message: `Keynote build-stage image export failed, so hybrid PPTX will use movie boundary frames. ${errorMessage(error)}`
+    });
+    return [];
+  }
+}
+
+async function listBuildStageImagePaths(dirPath: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dirPath);
+    return entries
+      .filter((name) => /\.(?:png|jpe?g|tiff?)$/i.test(name))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
+      .map((name) => path.join(dirPath, name));
+  } catch {
+    return [];
+  }
+}
+
+async function listFrameImagePaths(dirPath: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dirPath);
+    return entries
+      .filter((name) => /\.png$/i.test(name))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
+      .map((name) => path.join(dirPath, name));
+  } catch {
+    return [];
+  }
+}
+
+async function createStageAnchorsReportFromDirs(
+  stageImagesDir: string,
+  framesDir: string,
+  reportPath: string,
+  options: {
+    fps?: number;
+    passThreshold?: number;
+    sampleWidth?: number;
+    sampleHeight?: number;
+    searchWindowFrames?: number;
+  } = {}
+): Promise<StageAnchorReport> {
+  const stageImagePaths = await listBuildStageImagePaths(path.resolve(stageImagesDir));
+  const framePaths = await listFrameImagePaths(path.resolve(framesDir));
+  const fps = options.fps ?? 30;
+  const frames = framePaths.map((imagePath, index) => stageAnchorFrameFromPath(imagePath, index, fps));
+  const report = await createStageAnchorReport(stageImagePaths, frames, {
+    passThreshold: options.passThreshold,
+    sampleWidth: options.sampleWidth,
+    sampleHeight: options.sampleHeight,
+    searchWindowFrames: options.searchWindowFrames
+  });
+  await writeJson(path.resolve(reportPath), report);
+  return report;
+}
+
+function stageAnchorFrameFromPath(imagePath: string, fallbackIndex: number, fps: number): StageAnchorFrame {
+  const match = path.basename(imagePath).match(/(\d+)(?=\.png$)/i);
+  const frame = match ? Number(match[1]) : fallbackIndex;
+  const normalizedFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  return {
+    frame,
+    timeMs: Math.round((frame / normalizedFps) * 1000),
+    imagePath
+  };
+}
+
 function nativeAssetIsUsedBySlide(deck: DeckIR, assetId: string): boolean {
   return deck.deck.slides.some((slide) => slideUsesAsset(slide, assetId));
 }
@@ -1292,10 +1539,16 @@ async function createSegmentedMoviePptx(input: {
   runtime: ProductRuntimeSummary;
   splitVideo?: ProductBundleOptions["segmentVideoSplit"];
   createPoster?: ProductBundleOptions["segmentPosterCreate"];
+  stageImagePaths?: string[];
+  exportStageAnchorFrames?: ProductBundleOptions["stageAnchorFrameExport"];
+  extractStageAnchorFrame?: ProductBundleOptions["stageAnchorFrameExtractor"];
+  stageAnchorOptions?: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath"> & {
+    passThreshold?: number;
+  };
   splitOptions: SplitVideoSegmentsOptions;
-}): Promise<{ segmentPlanPath: string | null; pptxPath: string | null; staticPptxPath: string | null; hybridPptxPath: string | null; message?: string }> {
+}): Promise<{ segmentPlanPath: string | null; pptxPath: string | null; staticPptxPath: string | null; hybridPptxPath: string | null; anchoredHybridPptxPath: string | null; stageAnchorReportPath: string | null; message?: string }> {
   if (input.runtime.mode !== "keynote-movie" || !input.runtime.moviePath) {
-    return { segmentPlanPath: null, pptxPath: null, staticPptxPath: null, hybridPptxPath: null };
+    return { segmentPlanPath: null, pptxPath: null, staticPptxPath: null, hybridPptxPath: null, anchoredHybridPptxPath: null, stageAnchorReportPath: null };
   }
 
   const rawSegments = createSegmentPlan(input.deck);
@@ -1315,7 +1568,7 @@ async function createSegmentedMoviePptx(input: {
   });
 
   if (segments.length === 0) {
-    return { segmentPlanPath: "segment-plan.json", pptxPath: null, staticPptxPath: null, hybridPptxPath: null, message: "No playable timeline segments were found for segmented PPTX export." };
+    return { segmentPlanPath: "segment-plan.json", pptxPath: null, staticPptxPath: null, hybridPptxPath: null, anchoredHybridPptxPath: null, stageAnchorReportPath: null, message: "No playable timeline segments were found for segmented PPTX export." };
   }
 
   try {
@@ -1325,9 +1578,10 @@ async function createSegmentedMoviePptx(input: {
       input.paths.segmentsDir,
       input.splitOptions
     );
+    const hasStageImages = Boolean(input.stageImagePaths?.length);
     const posters = new Map<string, string>();
-    let staticFrames: StaticStepFrame[];
-    if (input.createPoster) {
+    let staticFrames: StaticStepFrame[] = [];
+    if (input.createPoster && !hasStageImages) {
       await mkdir(input.paths.segmentPostersDir, { recursive: true });
       const posterFrames: StaticStepFrame[] = [];
       for (const command of split.commands) {
@@ -1345,31 +1599,260 @@ async function createSegmentedMoviePptx(input: {
         }
       }
       staticFrames = posterFrames.length ? posterFrames : createStaticFramesFromPosters(split.commands, posters);
-    } else {
+    } else if (!hasStageImages) {
       for (const [id, posterPath] of await createSegmentPosters(split.commands, input.paths.segmentPostersDir)) {
         posters.set(id, posterPath);
       }
-      staticFrames = await createSegmentStaticFrames(split.commands, input.paths.segmentPostersDir);
     }
     const segmentedDeck = createSegmentedMovieDeck(input.deck, split.commands, posters);
     await exportIrToPptx(segmentedDeck, input.paths.segmentedPptx);
-    const staticStepsDeck = createStaticStepDeck(input.deck, staticFrames);
-    const staticPptxPath = staticStepsDeck ? "static-steps.pptx" : null;
-    if (staticStepsDeck) await exportIrToPptx(staticStepsDeck, input.paths.staticStepsPptx);
-    const hybridFrames = await selectMeaningfulHybridHoldFrames(staticFrames);
+    const staticStageDeck = input.stageImagePaths?.length ? createKeynoteStageImageDeck(input.deck, input.stageImagePaths) : undefined;
+    const staticPptxPath = staticStageDeck ? "static-steps.pptx" : null;
+    if (staticStageDeck) await exportIrToPptx(staticStageDeck, input.paths.staticStepsPptx);
+    const stageImagePaths = stageImagesAlignWithSegments(split.commands, input.stageImagePaths) ? input.stageImagePaths : [];
+    const stageFrames = stageImagePaths?.length
+      ? createStaticFramesFromStageImages(split.commands, stageImagePaths)
+      : [];
+    const hybridFrames = stageFrames.length
+      ? createHybridBoundaryFramesFromSamples(stageFrames)
+      : input.createPoster
+      ? createHybridBoundaryFramesFromSamples(staticFrames)
+      : hasStageImages
+      ? new Map()
+      : await createHybridBoundaryFrames(split.commands, input.paths.segmentPostersDir);
     const hybridDeck = createHybridStepDeck(input.deck, split.commands, posters, hybridFrames);
-    const hybridPptxPath = hybridDeck ? "hybrid.pptx" : null;
-    if (hybridDeck) await exportIrToPptx(hybridDeck, input.paths.hybridPptx);
-    return { segmentPlanPath: "segment-plan.json", pptxPath: "segmented.pptx", staticPptxPath, hybridPptxPath };
+    const hybridPptxPath = hybridDeck && (!hasStageImages || stageFrames.length) ? "hybrid.pptx" : null;
+    if (hybridDeck && hybridPptxPath) await exportIrToPptx(hybridDeck, input.paths.hybridPptx);
+    const anchored = await createAnchoredHybridPptx({
+      deck: input.deck,
+      paths: input.paths,
+      sourceMoviePath: input.paths.keynoteMovie,
+      stageImagePaths: input.stageImagePaths ?? [],
+      anchorCandidateFrames: createStageAnchorCandidateFrames(segments, input.stageImagePaths?.length ?? 0),
+      exportFrames: input.exportStageAnchorFrames,
+      extractStageAnchorFrame: input.extractStageAnchorFrame,
+      splitVideo: input.splitVideo,
+      splitOptions: input.splitOptions,
+      stageAnchorOptions: input.stageAnchorOptions ?? {}
+    });
+    return {
+      segmentPlanPath: "segment-plan.json",
+      pptxPath: "segmented.pptx",
+      staticPptxPath,
+      hybridPptxPath,
+      anchoredHybridPptxPath: anchored.pptxPath,
+      stageAnchorReportPath: anchored.reportPath
+    };
   } catch (error) {
     return {
       segmentPlanPath: "segment-plan.json",
       pptxPath: null,
       staticPptxPath: null,
       hybridPptxPath: null,
+      anchoredHybridPptxPath: null,
+      stageAnchorReportPath: null,
       message: `Segmented high-fidelity PPTX export failed. Install ffmpeg or use macOS avconvert, then rerun conversion. ${errorMessage(error)}`
     };
   }
+}
+
+async function createProductBundleQaReport(input: {
+  paths: ProductBundlePaths;
+  manifest: ProductBundleManifest;
+  createdAt: string;
+}): Promise<ProductBundleQaReport> {
+  const segmentCount = await readSegmentCount(input.paths.segmentPlan);
+  const buildStageImageCount = await countFilesMatching(input.paths.keynoteBuildStagesDir, (name) => /\.(?:png|jpe?g|tiff?)$/i.test(name));
+  const denseStaticFrameCount = await countFilesMatching(input.paths.segmentPostersDir, (name) => name.includes("-static-") && name.endsWith(".png"));
+  const stageAnchorReport = await readOptionalJson<StageAnchorReport>(input.paths.stageAnchorReport);
+  const candidateInputs: Array<{ kind: ProductQaCandidateKind; artifact: string | null; path: string }> = [
+    { kind: "anchored-hybrid-pptx", artifact: input.manifest.artifacts.anchoredHybridPptx, path: input.paths.anchoredHybridPptx },
+    { kind: "hybrid-pptx", artifact: input.manifest.artifacts.hybridPptx, path: input.paths.hybridPptx },
+    { kind: "segmented-pptx", artifact: input.manifest.artifacts.segmentedPptx, path: input.paths.segmentedPptx },
+    { kind: "static-steps-pptx", artifact: input.manifest.artifacts.staticStepsPptx, path: input.paths.staticStepsPptx },
+    { kind: "rebuilt-pptx", artifact: input.manifest.artifacts.rebuiltPptx, path: input.paths.rebuiltPptx }
+  ];
+  const candidates = (await Promise.all(candidateInputs.map((candidate) => inspectProductQaCandidate(candidate, input.paths.jobDir)))).filter(
+    (candidate): candidate is ProductQaCandidate => Boolean(candidate)
+  );
+  const issues = candidates.flatMap((candidate) => candidate.issues);
+  if (denseStaticFrameCount > 0) {
+    issues.push(`Detected ${denseStaticFrameCount} dense static sample frame(s); these are usually lower-quality intermediate animation states.`);
+  }
+  if (stageAnchorReport && stageAnchorReport.status !== "pass") {
+    issues.push(`Stage-anchor report is ${stageAnchorReport.status}: ${stageAnchorReport.message}`);
+    for (const candidate of candidates) {
+      if (candidate.kind === "hybrid-pptx") {
+        candidate.score = Math.min(candidate.score, 55);
+        candidate.issues.push("Hybrid PPTX was not recommended because stage-anchor matching did not pass; use segmented playback or static steps instead.");
+      }
+    }
+  }
+  const stageImagesMisaligned = buildStageImageCount > 0 && !stageAnchorReport && buildStageImageCount !== segmentCount + 1;
+  if (stageImagesMisaligned) {
+    issues.push(
+      `Keynote exported ${buildStageImageCount} build-stage image(s), but the movie segmentation has ${segmentCount} segment(s); stage images were not used as hybrid boundaries because the counts do not align.`
+    );
+    for (const candidate of candidates) {
+      if (candidate.kind === "hybrid-pptx") {
+        candidate.score = Math.max(0, candidate.score - 18);
+        candidate.issues.push("Hybrid PPTX uses movie boundary frames because Keynote build-stage image count does not align with video segment boundaries.");
+      }
+    }
+  }
+  const finalRecommended = selectRecommendedProductCandidate(candidates);
+  if (!finalRecommended) {
+    issues.push("No usable PPTX candidate was generated.");
+  }
+  for (const candidate of candidates) {
+    candidate.recommended = candidate === finalRecommended;
+  }
+  const status: ProductBundleQaReport["status"] = !finalRecommended ? "fail" : issues.length ? "warning" : "pass";
+  const report: ProductBundleQaReport = {
+    generatedAt: input.createdAt,
+    status,
+    recommendedKind: finalRecommended?.kind ?? null,
+    recommendedPptx: finalRecommended?.artifact ?? null,
+    message: finalRecommended
+      ? `Recommended ${finalRecommended.artifact} for this conversion. ${finalRecommended.strengths[0] ?? ""}`.trim()
+      : "No recommended PPTX could be selected.",
+    checks: {
+      sourceKind: input.manifest.sourceKind,
+      runtimeMode: input.manifest.runtime.mode,
+      segmentCount,
+      buildStageImageCount,
+      denseStaticFrameCount,
+      hasKeynoteMovie: Boolean(input.manifest.artifacts.keynoteMovie),
+      hasKeynoteBuildStages: Boolean(input.manifest.artifacts.keynoteBuildStages),
+      hasStageAnchorReport: Boolean(input.manifest.artifacts.stageAnchorReport),
+      hasHybridPptx: Boolean(input.manifest.artifacts.hybridPptx),
+      hasAnchoredHybridPptx: Boolean(input.manifest.artifacts.anchoredHybridPptx),
+      hasSegmentedPptx: Boolean(input.manifest.artifacts.segmentedPptx)
+    },
+    candidates
+  };
+  await writeJson(input.paths.productQa, report);
+  return report;
+}
+
+async function inspectProductQaCandidate(
+  input: { kind: ProductQaCandidateKind; artifact: string | null; path: string },
+  jobDir: string
+): Promise<ProductQaCandidate | undefined> {
+  if (!input.artifact) return undefined;
+  const absolutePath = path.isAbsolute(input.path) ? input.path : path.join(jobDir, input.path);
+  const strengths: string[] = [];
+  const issues: string[] = [];
+  let byteSize: number | null = null;
+  let slideCount: number | null = null;
+  let mediaCount: number | null = null;
+  let imageCount: number | null = null;
+  const exists = await fileExistsWithContent(absolutePath);
+  if (!exists) {
+    issues.push("Artifact is listed in the manifest but the file is missing or empty.");
+  } else {
+    byteSize = (await stat(absolutePath)).size;
+    try {
+      const deck = await parsePptxToIr(absolutePath);
+      slideCount = deck.deck.slides.length;
+      mediaCount = countObjectsByType(deck, "media");
+      imageCount = countObjectsByType(deck, "image");
+    } catch (error) {
+      issues.push(`Could not parse PPTX for QA: ${errorMessage(error)}`);
+    }
+  }
+
+  if (input.kind === "anchored-hybrid-pptx") {
+    strengths.push("Best aligned candidate when available: uses Keynote stage-image anchors to cut the rendered movie between exact visual states.");
+    if ((mediaCount ?? 0) === 0) issues.push("Anchored hybrid PPTX has no embedded video segments.");
+    if ((imageCount ?? 0) === 0) issues.push("Anchored hybrid PPTX has no still stage frames.");
+  } else if (input.kind === "hybrid-pptx") {
+    strengths.push("Best presenter-control candidate: alternates stable still states with Keynote-rendered video animation segments.");
+    if ((mediaCount ?? 0) === 0) issues.push("Hybrid PPTX has no embedded video segments.");
+    if ((imageCount ?? 0) === 0) issues.push("Hybrid PPTX has no still boundary frames.");
+  } else if (input.kind === "segmented-pptx") {
+    strengths.push("Smoothest animation candidate: uses Keynote-rendered video segments with one segment per slide.");
+    if ((mediaCount ?? 0) === 0) issues.push("Segmented PPTX has no embedded video segments.");
+  } else if (input.kind === "rebuilt-pptx") {
+    strengths.push("Editable fallback candidate generated from reconstructed IR.");
+    if ((mediaCount ?? 0) > 0) issues.push("Rebuilt PPTX unexpectedly contains media objects.");
+  } else {
+    strengths.push("Fallback still-step candidate.");
+  }
+
+  const score = scoreProductQaCandidate(input.kind, exists, slideCount, mediaCount, imageCount, issues);
+  return {
+    kind: input.kind,
+    artifact: input.artifact,
+    path: absolutePath,
+    exists,
+    score,
+    recommended: false,
+    slideCount,
+    mediaCount,
+    imageCount,
+    byteSize,
+    strengths,
+    issues
+  };
+}
+
+function scoreProductQaCandidate(
+  kind: ProductQaCandidateKind,
+  exists: boolean,
+  slideCount: number | null,
+  mediaCount: number | null,
+  imageCount: number | null,
+  issues: string[]
+): number {
+  if (!exists || slideCount === null) return 0;
+  const base =
+    kind === "anchored-hybrid-pptx" ? 96 : kind === "hybrid-pptx" ? 90 : kind === "segmented-pptx" ? 80 : kind === "static-steps-pptx" ? 70 : 40;
+  const mediaBonus = Math.min(10, mediaCount ?? 0);
+  const boundaryBonus = kind === "hybrid-pptx" || kind === "anchored-hybrid-pptx" ? Math.min(10, imageCount ?? 0) : 0;
+  const issuePenalty = issues.length * 12;
+  return Math.max(0, Math.min(100, base + mediaBonus + boundaryBonus - issuePenalty));
+}
+
+function selectRecommendedProductCandidate(candidates: ProductQaCandidate[]): ProductQaCandidate | undefined {
+  return candidates
+    .filter((candidate) => candidate.exists && candidate.score > 0)
+    .sort((a, b) => b.score - a.score || productQaKindPriority(b.kind) - productQaKindPriority(a.kind))[0];
+}
+
+function productQaKindPriority(kind: ProductQaCandidateKind): number {
+  if (kind === "anchored-hybrid-pptx") return 5;
+  if (kind === "hybrid-pptx") return 4;
+  if (kind === "segmented-pptx") return 3;
+  if (kind === "static-steps-pptx") return 2;
+  return 1;
+}
+
+async function readSegmentCount(segmentPlanPath: string): Promise<number> {
+  try {
+    const plan = await readJson<{ segments?: unknown[] }>(segmentPlanPath);
+    return Array.isArray(plan.segments) ? plan.segments.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function countFilesMatching(dirPath: string, predicate: (name: string) => boolean): Promise<number> {
+  try {
+    return (await readdir(dirPath)).filter(predicate).length;
+  } catch {
+    return 0;
+  }
+}
+
+function countObjectsByType(deck: DeckIR, type: DeckIR["deck"]["slides"][number]["objects"][number]["type"]): number {
+  return deck.deck.slides.reduce((sum, slide) => sum + slide.objects.reduce((slideSum, object) => slideSum + countObjectTypeTree(object, type), 0), 0);
+}
+
+function countObjectTypeTree(object: DeckIR["deck"]["slides"][number]["objects"][number], type: DeckIR["deck"]["slides"][number]["objects"][number]["type"]): number {
+  const self = object.type === type ? 1 : 0;
+  if (object.type !== "group") return self;
+  return self + object.children.reduce((sum, child) => sum + countObjectTypeTree(child, type), 0);
 }
 
 async function readOptionalMovieDurationMs(moviePath: string): Promise<number | undefined> {
@@ -1391,14 +1874,19 @@ async function createSegmentPosters(commands: SplitVideoSegmentsResult["commands
 }
 
 async function createSegmentPoster(videoPath: string, durationMs: number, outputDir: string, id: string): Promise<string | undefined> {
-  const sampleMs = Math.max(500, Math.min(durationMs * 0.9, durationMs - 250));
+  const sampleMs = finalFrameSampleMs(durationMs);
   return createSegmentPosterAt(videoPath, sampleMs, outputDir, `${id}-poster`);
+}
+
+function finalFrameSampleMs(durationMs: number): number {
+  const duration = Math.max(1, Math.round(durationMs));
+  return Math.max(0, Math.min(duration - 1, duration - 250));
 }
 
 function posterSampleMs(durationMs: number, index: number, count: number): number {
   const duration = Math.max(1, Math.round(durationMs));
-  if (count <= 1) return Math.max(0, Math.min(duration - 1, Math.round(duration * 0.9)));
-  if (index >= count - 1) return Math.max(0, duration - 250);
+  if (count <= 1) return finalFrameSampleMs(duration);
+  if (index >= count - 1) return finalFrameSampleMs(duration);
   const ratio = (index + 1) / count;
   return Math.max(0, Math.min(duration - 1, Math.round(duration * ratio)));
 }
@@ -1408,6 +1896,357 @@ interface StaticStepFrame {
   imagePath: string;
   segment: VideoSegmentPlanEntry;
   sampleMs: number;
+  role?: "start" | "end" | "sample";
+}
+
+interface HybridSegmentFrames {
+  start?: StaticStepFrame;
+  end?: StaticStepFrame;
+}
+
+async function createHybridBoundaryFrames(commands: SplitVideoSegmentsResult["commands"], outputDir: string): Promise<Map<string, HybridSegmentFrames>> {
+  const frames = new Map<string, HybridSegmentFrames>();
+  await mkdir(outputDir, { recursive: true });
+  for (const command of commands) {
+    const segmentFrames: HybridSegmentFrames = {};
+    const startImagePath = await createSegmentPosterAt(command.outputPath, 0, outputDir, `${command.segment.id}-hybrid-start`);
+    if (startImagePath) {
+      segmentFrames.start = {
+        id: `${command.segment.id}-hybrid-start`,
+        imagePath: startImagePath,
+        segment: command.segment,
+        sampleMs: 0,
+        role: "start"
+      };
+    }
+    const endSampleMs = finalFrameSampleMs(command.segment.durationMs);
+    const endImagePath = await createSegmentPosterAt(command.outputPath, endSampleMs, outputDir, `${command.segment.id}-hybrid-end`);
+    if (endImagePath) {
+      segmentFrames.end = {
+        id: `${command.segment.id}-hybrid-end`,
+        imagePath: endImagePath,
+        segment: command.segment,
+        sampleMs: endSampleMs,
+        role: "end"
+      };
+    }
+    frames.set(command.segment.id, segmentFrames);
+  }
+  return frames;
+}
+
+function createHybridBoundaryFramesFromSamples(frames: StaticStepFrame[]): Map<string, HybridSegmentFrames> {
+  const boundaries = new Map<string, HybridSegmentFrames>();
+  for (const [segmentId, segmentFrames] of groupStaticFramesBySegment(frames)) {
+    const sorted = [...segmentFrames].sort((a, b) => a.sampleMs - b.sampleMs);
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    boundaries.set(segmentId, {
+      start: first ? { ...first, role: "start" } : undefined,
+      end: last ? { ...last, role: "end" } : undefined
+    });
+  }
+  return boundaries;
+}
+
+function stageImagesAlignWithSegments(commands: SplitVideoSegmentsResult["commands"], stageImagePaths: string[] | undefined): stageImagePaths is string[] {
+  return Boolean(stageImagePaths && stageImagePaths.length === commands.length + 1);
+}
+
+function createStaticFramesFromStageImages(commands: SplitVideoSegmentsResult["commands"], stageImagePaths: string[]): StaticStepFrame[] {
+  const frames: StaticStepFrame[] = [];
+  for (const [index, command] of commands.entries()) {
+    const startImagePath = stageImagePaths[index];
+    if (startImagePath) {
+      frames.push({
+        id: `${command.segment.id}-stage-start`,
+        imagePath: startImagePath,
+        segment: command.segment,
+        sampleMs: 0,
+        role: "start"
+      });
+    }
+    const endImagePath = stageImagePaths[index + 1];
+    if (endImagePath) {
+      frames.push({
+        id: `${command.segment.id}-stage-end`,
+        imagePath: endImagePath,
+        segment: command.segment,
+        sampleMs: command.segment.durationMs,
+        role: "end"
+      });
+    }
+  }
+  return frames;
+}
+
+async function createAnchoredHybridPptx(input: {
+  deck: DeckIR;
+  paths: ProductBundlePaths;
+  sourceMoviePath: string;
+  stageImagePaths: string[];
+  anchorCandidateFrames?: StageAnchorFrame[];
+  exportFrames?: ProductBundleOptions["stageAnchorFrameExport"];
+  extractStageAnchorFrame?: ProductBundleOptions["stageAnchorFrameExtractor"];
+  splitVideo?: ProductBundleOptions["segmentVideoSplit"];
+  splitOptions: SplitVideoSegmentsOptions;
+  stageAnchorOptions: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath"> & {
+    passThreshold?: number;
+  };
+}): Promise<{ reportPath: string | null; pptxPath: string | null }> {
+  if (input.stageImagePaths.length < 2) return { reportPath: null, pptxPath: null };
+
+  try {
+    const frames = await (input.exportFrames ?? exportStageAnchorFramesFromMovie)(
+      input.deck,
+      input.sourceMoviePath,
+      input.paths.stageAnchorFrames,
+      input.stageAnchorOptions,
+      input.extractStageAnchorFrame,
+      input.anchorCandidateFrames
+    );
+    const report = await createStageAnchorReport(input.stageImagePaths, frames, {
+      passThreshold: input.stageAnchorOptions.passThreshold,
+      sampleWidth: 160,
+      sampleHeight: 90
+    });
+    await writeJson(input.paths.stageAnchorReport, report);
+
+    if (report.status !== "pass") {
+      input.deck.conversion?.messages.push({
+        severity: "warning",
+        code: "keynote-stage-anchor-low-confidence",
+        message: report.message
+      });
+      return { reportPath: "stage-anchor-report.json", pptxPath: null };
+    }
+
+    const intervals = createAnchorIntervals(report);
+    if (intervals.length === 0) {
+      return { reportPath: "stage-anchor-report.json", pptxPath: null };
+    }
+
+    const anchorSegments = intervals.map((interval, index) => {
+      const segment = segmentForAnchorTime(createSegmentPlan(input.deck), interval.start.timeMs ?? 0) ?? createSegmentPlan(input.deck)[0];
+      return {
+        id: `anchor-segment-${index + 1}`,
+        slideIndex: segment?.slideIndex ?? 0,
+        clickIndex: segment?.clickIndex ?? index,
+        startMs: Math.round(interval.start.timeMs ?? 0),
+        endMs: Math.round(interval.end.timeMs ?? 0),
+        durationMs: Math.max(1, Math.round((interval.end.timeMs ?? 0) - (interval.start.timeMs ?? 0))),
+        outputName: `anchor-segment-${index + 1}.mp4`
+      };
+    });
+    const split = await (input.splitVideo ?? splitVideoIntoSegments)(
+      input.sourceMoviePath,
+      anchorSegments,
+      path.join(input.paths.segmentsDir, "anchored"),
+      input.splitOptions
+    );
+    const framesBySegment = new Map<string, HybridSegmentFrames>();
+    const posters = new Map<string, string>();
+    for (const [index, command] of split.commands.entries()) {
+      const interval = intervals[index];
+      if (!interval) continue;
+      posters.set(command.segment.id, interval.start.stageImagePath);
+      framesBySegment.set(command.segment.id, {
+        start: stageAnchorMatchToStaticFrame(interval.start, command.segment, "start", 0),
+        end: stageAnchorMatchToStaticFrame(interval.end, command.segment, "end", command.segment.durationMs)
+      });
+    }
+
+    const deck = createHybridStepDeck(input.deck, split.commands, posters, framesBySegment);
+    if (!deck) return { reportPath: "stage-anchor-report.json", pptxPath: null };
+    deck.metadata = {
+      ...(deck.metadata ?? {}),
+      title: `${input.deck.metadata?.title ?? input.deck.deck.title ?? "Keynote"} anchored hybrid playback`,
+      sourceApplication: "KeyMorph stage-anchor hybrid PPTX"
+    };
+    deck.conversion?.messages.unshift({
+      severity: "info",
+      code: "stage-anchor-hybrid-pptx",
+      message: "Generated from confident Keynote build-stage image anchors matched against the rendered Keynote movie."
+    });
+    await exportIrToPptx(deck, input.paths.anchoredHybridPptx);
+    return { reportPath: "stage-anchor-report.json", pptxPath: "anchored-hybrid.pptx" };
+  } catch (error) {
+    input.deck.conversion?.messages.push({
+      severity: "warning",
+      code: "keynote-stage-anchor-unavailable",
+      message: `Could not create stage-anchor hybrid PPTX. ${errorMessage(error)}`
+    });
+    return { reportPath: null, pptxPath: null };
+  }
+}
+
+async function exportStageAnchorFramesFromMovie(
+  _deck: DeckIR,
+  inputMoviePath: string,
+  framesDir: string,
+  options: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath"> = {},
+  extractFrame?: ProductBundleOptions["stageAnchorFrameExtractor"],
+  candidateFrames?: StageAnchorFrame[]
+): Promise<StageAnchorFrame[]> {
+  const fps = options.fps ?? 8;
+  await rm(framesDir, { recursive: true, force: true });
+  await mkdir(framesDir, { recursive: true });
+  const ffmpeg = options.ffmpegPath ?? "ffmpeg";
+  if (await commandAvailable(ffmpeg)) {
+    await runCommand(ffmpeg, [
+      "-y",
+      "-i",
+      inputMoviePath,
+      "-vf",
+      `fps=${fps}`,
+      "-start_number",
+      "0",
+      path.join(framesDir, "frame-%06d.png")
+    ]);
+    return (await listFrameImagePaths(framesDir)).map((imagePath, index) => stageAnchorFrameFromPath(imagePath, index, fps));
+  }
+
+  const durationMs = await readOptionalMovieDurationMs(inputMoviePath);
+  if (!durationMs) {
+    throw new Error("Stage-anchor frame extraction requires ffmpeg, or a readable movie duration for macOS avconvert fallback.");
+  }
+  const fallbackCandidates = candidateFrames?.length
+    ? normalizeStageAnchorCandidateFrames(candidateFrames, durationMs, framesDir)
+    : createRegularStageAnchorCandidateFrames(durationMs, fps, framesDir);
+  const frames: StageAnchorFrame[] = [];
+  for (const candidate of fallbackCandidates) {
+    const imagePath = await (extractFrame ?? extractStageAnchorFrameWithAvconvert)(inputMoviePath, candidate, framesDir);
+    if (imagePath) {
+      frames.push({ ...candidate, imagePath });
+    }
+  }
+  if (frames.length === 0) {
+    throw new Error("Stage-anchor frame extraction produced no frames.");
+  }
+  return frames;
+}
+
+function createStageAnchorCandidateFrames(segments: VideoSegmentPlanEntry[], stageCount: number): StageAnchorFrame[] {
+  const durationMs = Math.max(0, ...segments.map((segment) => segment.endMs));
+  const boundaryTimes = segments.flatMap((segment) => [segment.startMs, segment.endMs]);
+  const times = new Set<number>();
+  for (const timeMs of boundaryTimes) addStageAnchorCandidateTime(times, timeMs, durationMs);
+
+  const normalizedStageCount = Math.max(0, Math.round(stageCount));
+  if (durationMs > 0 && normalizedStageCount > 0) {
+    const uniformSamples = Math.min(220, Math.max(normalizedStageCount * 2, boundaryTimes.length));
+    const denominator = Math.max(1, uniformSamples - 1);
+    for (let index = 0; index < uniformSamples; index += 1) {
+      addStageAnchorCandidateTime(times, (durationMs * index) / denominator, durationMs);
+    }
+
+    const neighborhoodMs = Math.max(80, Math.min(250, durationMs / Math.max(8, normalizedStageCount * 8)));
+    for (const boundaryTime of boundaryTimes.slice(0, 160)) {
+      addStageAnchorCandidateTime(times, boundaryTime - neighborhoodMs, durationMs);
+      addStageAnchorCandidateTime(times, boundaryTime + neighborhoodMs, durationMs);
+    }
+  }
+
+  const sortedTimes = [...times]
+    .filter((timeMs) => Number.isFinite(timeMs) && timeMs >= 0)
+    .sort((a, b) => a - b);
+  return sortedTimes.map((timeMs, index) => ({
+    frame: index,
+    timeMs,
+    imagePath: ""
+  }));
+}
+
+function addStageAnchorCandidateTime(times: Set<number>, timeMs: number, durationMs: number): void {
+  if (!Number.isFinite(timeMs)) return;
+  times.add(Math.max(0, Math.min(durationMs, Math.round(timeMs))));
+}
+
+function normalizeStageAnchorCandidateFrames(frames: StageAnchorFrame[], durationMs: number, framesDir: string): StageAnchorFrame[] {
+  const seen = new Set<number>();
+  return frames
+    .map((frame) => Math.max(0, Math.min(durationMs, Math.round(frame.timeMs))))
+    .filter((timeMs) => {
+      if (seen.has(timeMs)) return false;
+      seen.add(timeMs);
+      return true;
+    })
+    .sort((a, b) => a - b)
+    .map((timeMs, index) => ({
+      frame: index,
+      timeMs,
+      imagePath: path.join(framesDir, `frame-${String(index).padStart(6, "0")}.png`)
+    }));
+}
+
+function createRegularStageAnchorCandidateFrames(durationMs: number, fps: number, framesDir: string): StageAnchorFrame[] {
+  const totalFrames = Math.max(2, Math.ceil((durationMs / 1000) * fps) + 1);
+  return Array.from({ length: totalFrames }, (_, frame) => ({
+    frame,
+    timeMs: Math.min(durationMs, Math.round((frame / fps) * 1000)),
+    imagePath: path.join(framesDir, `frame-${String(frame).padStart(6, "0")}.png`)
+  }));
+}
+
+async function extractStageAnchorFrameWithAvconvert(inputMoviePath: string, frame: StageAnchorFrame, outputDir: string): Promise<string | undefined> {
+  const sampleVideo = path.join(outputDir, `anchor-${String(frame.frame).padStart(6, "0")}-source.mp4`);
+  try {
+    await runCommand("/usr/bin/avconvert", [
+      "--source",
+      inputMoviePath,
+      "--output",
+      sampleVideo,
+      "--replace",
+      "--preset",
+      "PresetHighestQuality",
+      "--start",
+      formatSeconds(frame.timeMs / 1000),
+      "--duration",
+      "0.2"
+    ]);
+    await runCommand("/usr/bin/qlmanage", ["-t", "-s", "2560", "-o", outputDir, sampleVideo]);
+    const generated = `${sampleVideo}.png`;
+    if (await fileExistsWithContent(generated)) {
+      await rename(generated, frame.imagePath);
+      return frame.imagePath;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function createAnchorIntervals(report: StageAnchorReport): Array<{ start: StageAnchorReport["matches"][number]; end: StageAnchorReport["matches"][number] }> {
+  const matches = report.matches
+    .filter((match) => match.confident && match.timeMs !== null)
+    .sort((a, b) => (a.timeMs ?? 0) - (b.timeMs ?? 0) || a.stageIndex - b.stageIndex);
+  const intervals: Array<{ start: StageAnchorReport["matches"][number]; end: StageAnchorReport["matches"][number] }> = [];
+  for (let index = 0; index < matches.length - 1; index += 1) {
+    const start = matches[index]!;
+    const end = matches[index + 1]!;
+    if ((end.timeMs ?? 0) <= (start.timeMs ?? 0)) continue;
+    intervals.push({ start, end });
+  }
+  return intervals;
+}
+
+function segmentForAnchorTime(segments: VideoSegmentPlanEntry[], timeMs: number): VideoSegmentPlanEntry | undefined {
+  return segments.find((segment) => timeMs >= segment.startMs && timeMs <= segment.endMs) ?? segments.find((segment) => timeMs < segment.endMs) ?? segments.at(-1);
+}
+
+function stageAnchorMatchToStaticFrame(
+  match: StageAnchorReport["matches"][number],
+  segment: VideoSegmentPlanEntry,
+  role: "start" | "end",
+  sampleMs: number
+): StaticStepFrame {
+  return {
+    id: `anchor-stage-${match.stageIndex + 1}-${role}`,
+    imagePath: match.stageImagePath,
+    segment,
+    sampleMs,
+    role
+  };
 }
 
 async function createSegmentStaticFrames(commands: SplitVideoSegmentsResult["commands"], outputDir: string): Promise<StaticStepFrame[]> {
@@ -1457,7 +2296,7 @@ async function createSegmentPosterAt(videoPath: string, sampleMs: number, output
       "--duration",
       "0.5"
     ]);
-    await runCommand("/usr/bin/qlmanage", ["-t", "-s", "5120", "-o", outputDir, sampleVideo]);
+    await runCommand("/usr/bin/qlmanage", ["-t", "-s", "2560", "-o", outputDir, sampleVideo]);
     const generated = `${sampleVideo}.png`;
     if (await fileExistsWithContent(generated)) return generated;
   } catch {
@@ -1656,19 +2495,25 @@ function createHybridStepDeck(
   sourceDeck: DeckIR,
   commands: SplitVideoSegmentsResult["commands"],
   posters: Map<string, string>,
-  frames: StaticStepFrame[]
+  framesBySegment: Map<string, HybridSegmentFrames>
 ): DeckIR | undefined {
   if (commands.length === 0) return undefined;
   const slides: Slide[] = [];
-  const framesBySegment = groupStaticFramesBySegment(frames);
+  let previousHoldFrame: StaticStepFrame | undefined;
 
   for (const command of commands) {
-    const segmentFrames = (framesBySegment.get(command.segment.id) ?? []).sort((a, b) => a.sampleMs - b.sampleMs);
+    const segmentFrames = framesBySegment.get(command.segment.id);
+    if (segmentFrames?.start && !sameFrame(previousHoldFrame, segmentFrames.start)) {
+      const startHoldSlideIndex = slides.length;
+      slides.push(createHybridHoldSlide(sourceDeck, segmentFrames.start, startHoldSlideIndex));
+      previousHoldFrame = segmentFrames.start;
+    }
     const videoSlideIndex = slides.length;
     slides.push(createHybridVideoSlide(sourceDeck, command, posters.get(command.segment.id), videoSlideIndex));
-    for (const frame of segmentFrames) {
-      const holdSlideIndex = slides.length;
-      slides.push(createHybridHoldSlide(sourceDeck, frame, holdSlideIndex));
+    if (segmentFrames?.end && !sameFrame(previousHoldFrame, segmentFrames.end)) {
+      const endHoldSlideIndex = slides.length;
+      slides.push(createHybridHoldSlide(sourceDeck, segmentFrames.end, endHoldSlideIndex));
+      previousHoldFrame = segmentFrames.end;
     }
   }
 
@@ -1693,7 +2538,7 @@ function createHybridStepDeck(
           severity: "info",
           code: "hybrid-video-static-pptx",
           message:
-            "Generated from Keynote-rendered movie segments, preserving each smooth video interval and adding click-held visual states only when the rendered movie shows a meaningful completed state."
+            "Generated from Keynote-rendered movie segments, alternating stable segment boundary stills with smooth full video intervals."
         }
       ],
       degradedFeatures: [
@@ -1707,6 +2552,10 @@ function createHybridStepDeck(
       ]
     }
   };
+}
+
+function sameFrame(a: StaticStepFrame | undefined, b: StaticStepFrame | undefined): boolean {
+  return Boolean(a && b && a.imagePath === b.imagePath);
 }
 
 function createHybridVideoSlide(
@@ -1902,6 +2751,70 @@ function createStaticStepDeck(
   };
 }
 
+function createKeynoteStageImageDeck(sourceDeck: DeckIR, stageImagePaths: string[]): DeckIR | undefined {
+  if (stageImagePaths.length === 0) return undefined;
+  const slides: Slide[] = stageImagePaths.map((imagePath, index) => ({
+    id: `keynote-stage-slide-${index + 1}`,
+    index,
+    name: `Keynote stage ${index + 1}`,
+    background: { type: "solid", color: "#000000" },
+    objects: [
+      {
+        id: `keynote-stage-image-${index + 1}`,
+        type: "image",
+        name: `Keynote build stage ${index + 1}`,
+        bounds: { x: 0, y: 0, width: sourceDeck.deck.size.width, height: sourceDeck.deck.size.height },
+        opacity: 1,
+        source: { uri: imagePath },
+        metadata: {
+          keynoteBuildStageIndex: index,
+          keymorphKeynoteBuildStage: true
+        }
+      }
+    ],
+    timeline: { durationMs: 1, events: [], dependencyGraph: { edges: [] } },
+    transition: { type: "cut", trigger: "click", durationMs: 0 },
+    metadata: {
+      keynoteBuildStageIndex: index,
+      keymorphKeynoteBuildStage: true
+    }
+  }));
+
+  return {
+    irVersion: IR_VERSION,
+    metadata: {
+      ...(sourceDeck.metadata ?? {}),
+      title: `${sourceDeck.metadata?.title ?? sourceDeck.deck.title ?? "Keynote"} Keynote build stages`,
+      sourceApplication: "KeyMorph Keynote all-stage image PPTX"
+    },
+    deck: {
+      id: `${sourceDeck.deck.id}-keynote-build-stages`,
+      title: `${sourceDeck.deck.title ?? "Keynote"} Keynote build stages`,
+      size: sourceDeck.deck.size,
+      slides
+    },
+    conversion: {
+      status: "partial",
+      messages: [
+        {
+          severity: "info",
+          code: "keynote-build-stage-image-pptx",
+          message: "Generated directly from Keynote's all-stage image export, with one full-slide image per Keynote build stage."
+        }
+      ],
+      degradedFeatures: [
+        {
+          code: "keynote-build-stage-image-pptx-not-editable",
+          severity: "info",
+          area: "media",
+          description: "Static stage PPTX preserves Keynote-rendered build states but replaces editable slide objects with full-slide images.",
+          fallback: "Edit the source Keynote deck and rerun conversion to refresh the stage images."
+        }
+      ]
+    }
+  };
+}
+
 async function writeMovieRuntime(paths: ProductBundlePaths): Promise<ProductRuntimeSummary> {
   await writeFile(paths.runtimeHtml, renderMovieRuntimeHtml("keynote-movie.m4v"), "utf8");
   return {
@@ -1957,6 +2870,7 @@ function createBundlePaths(jobDir: string, sourceName: string): ProductBundlePat
     keynoteHtmlDir: path.join(jobDir, "keynote-html"),
     keynoteHtmlIndex: path.join(jobDir, "keynote-html", "index.html"),
     keynoteMovie: path.join(jobDir, "keynote-movie.m4v"),
+    keynoteBuildStagesDir: path.join(jobDir, "keynote-build-stages"),
     segmentsDir: path.join(jobDir, "segments"),
     segmentPlan: path.join(jobDir, "segment-plan.json"),
     segmentPostersDir: path.join(jobDir, "posters"),
@@ -1965,6 +2879,9 @@ function createBundlePaths(jobDir: string, sourceName: string): ProductBundlePat
     segmentedPptx: path.join(jobDir, "segmented.pptx"),
     staticStepsPptx: path.join(jobDir, "static-steps.pptx"),
     hybridPptx: path.join(jobDir, "hybrid.pptx"),
+    anchoredHybridPptx: path.join(jobDir, "anchored-hybrid.pptx"),
+    stageAnchorReport: path.join(jobDir, "stage-anchor-report.json"),
+    productQa: path.join(jobDir, "product-qa.json"),
     lossReport: path.join(jobDir, "loss-report.json"),
     manifest: path.join(jobDir, "manifest.json"),
     videoPlan: path.join(jobDir, "video-plan.json"),
@@ -1974,6 +2891,7 @@ function createBundlePaths(jobDir: string, sourceName: string): ProductBundlePat
     framesLatest: path.join(jobDir, "frames", "latest"),
     frameFidelity: path.join(jobDir, "frame-fidelity.json"),
     frameDiffs: path.join(jobDir, "frame-diffs"),
+    stageAnchorFrames: path.join(jobDir, "frames", "keynote-anchor"),
     baselineStatus: path.join(jobDir, "baseline-status.json"),
     baselineMovie: path.join(jobDir, "baseline", "keynote-reference.m4v"),
     baselineFrames: path.join(jobDir, "frames", "baseline"),
@@ -2012,10 +2930,15 @@ function createBundleManifest(input: {
       irRuntimeHtml: null,
       keynoteHtml: null,
       keynoteMovie: null,
+      keynoteBuildStages: null,
       segmentPlan: null,
       segmentedPptx: null,
       staticStepsPptx: null,
       hybridPptx: null,
+      anchoredHybridPptx: null,
+      stageAnchorReport: null,
+      productQa: "product-qa.json",
+      recommendedPptx: null,
       nativeAssets: null,
       rebuiltPptx: "rebuilt.pptx",
       lossReport: "loss-report.json",
@@ -2073,6 +2996,27 @@ function createBundleManifest(input: {
       endpoint: null,
       message: "Keynote export is available on demand and may ask macOS for Keynote automation permission.",
       outputPath: input.paths.rebuiltKeynote
+    },
+    productQa: {
+      generatedAt: input.createdAt,
+      status: "warning",
+      recommendedKind: null,
+      recommendedPptx: null,
+      message: "Product QA has not run yet.",
+      checks: {
+        sourceKind: input.sourceKind,
+        runtimeMode: "keymorph-ir",
+        segmentCount: 0,
+        buildStageImageCount: 0,
+        denseStaticFrameCount: 0,
+        hasKeynoteMovie: false,
+        hasKeynoteBuildStages: false,
+        hasStageAnchorReport: false,
+        hasHybridPptx: false,
+        hasAnchoredHybridPptx: false,
+        hasSegmentedPptx: false
+      },
+      candidates: []
     }
   };
 }
@@ -2147,6 +3091,14 @@ async function readJson<T>(filePath: string): Promise<T> {
   return JSON.parse(source) as T;
 }
 
+async function readOptionalJson<T>(filePath: string): Promise<T | null> {
+  try {
+    return await readJson<T>(filePath);
+  } catch {
+    return null;
+  }
+}
+
 async function writeJson(filePath: string, value: unknown): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -2212,6 +3164,41 @@ function parsePositiveNumber(value: unknown): number | undefined {
   return number;
 }
 
+function parsePositiveInteger(value: unknown): number | undefined {
+  const number = parsePositiveNumber(value);
+  return number === undefined ? undefined : Math.max(1, Math.round(number));
+}
+
+async function normalizeProductVideoOptions(options: ProductBundleOptions["video"] = {}): Promise<ProductBundleOptions["video"]> {
+  if (options.ffmpegPath) return options;
+  const discovered = await discoverFfmpegPath();
+  return discovered ? { ...options, ffmpegPath: discovered } : options;
+}
+
+async function discoverFfmpegPath(): Promise<string | undefined> {
+  if (await commandAvailable("ffmpeg")) return "ffmpeg";
+  const candidates = [
+    process.env.KEYMORPH_FFMPEG_PATH,
+    path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
+    path.join(path.dirname(process.cwd()), "node_modules", "ffmpeg-static", "ffmpeg"),
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    path.join(process.env.HOME ?? "", "WX_History", "WeFlow", "node_modules", "ffmpeg-static", "ffmpeg")
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    if (await commandAvailable(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function commandAvailable(command: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(command, ["-version"], { stdio: "ignore" });
+    child.once("error", () => resolve(false));
+    child.once("exit", (code) => resolve(code === 0));
+  });
+}
+
 function parseFlags(args: string[]): Record<string, string | true> {
   const flags: Record<string, string | true> = {};
   for (let index = 0; index < args.length; index += 1) {
@@ -2245,8 +3232,14 @@ function printBundleSummary(bundle: ProductBundleResult): void {
   console.log(`  IR: ${bundle.paths.deckIr}`);
   console.log(`  HTML runtime: ${pathToFileURL(bundle.paths.runtimeHtml).toString()}`);
   console.log(`  rebuilt PPTX: ${bundle.paths.rebuiltPptx}`);
+  if (bundle.manifest.artifacts.recommendedPptx) {
+    console.log(`  recommended PPTX: ${path.join(bundle.paths.jobDir, bundle.manifest.artifacts.recommendedPptx)}`);
+  }
   if (bundle.manifest.artifacts.segmentedPptx) {
     console.log(`  segmented PPTX: ${bundle.paths.segmentedPptx}`);
+  }
+  if (bundle.manifest.artifacts.anchoredHybridPptx) {
+    console.log(`  anchored hybrid PPTX: ${bundle.paths.anchoredHybridPptx}`);
   }
   if (bundle.manifest.artifacts.hybridPptx) {
     console.log(`  hybrid PPTX: ${bundle.paths.hybridPptx}`);
@@ -2258,6 +3251,7 @@ function printBundleSummary(bundle: ProductBundleResult): void {
     console.log(`  segment plan: ${bundle.paths.segmentPlan}`);
   }
   console.log(`  loss report: ${bundle.paths.lossReport}`);
+  console.log(`  product QA: ${bundle.paths.productQa}`);
   console.log(`  manifest: ${bundle.paths.manifest}`);
   console.log(`  video plan: ${bundle.paths.videoPlan}`);
   console.log(`  video deps: ${bundle.videoDependencies.missing.length ? `missing ${bundle.videoDependencies.missing.join(", ")}` : "ready"}`);

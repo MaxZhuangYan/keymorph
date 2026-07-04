@@ -14,6 +14,7 @@ import {
   createVideoFrameFidelityReport,
   createVideoExportPlan,
   createVideoFramePlan,
+  createStageAnchorReport,
   describeVideoDependencies,
   readMovieDurationMs,
   resolveVideoDependencies,
@@ -207,6 +208,110 @@ describe("video export planning", () => {
     assert.equal(result.mismatchRatio, 0.5);
     assert.equal(result.diffPath, diffPath);
     assert.deepEqual(Array.from(decodePng(await readFile(diffPath)).data.slice(4, 8)), [255, 40, 40, 255]);
+  });
+
+  test("matches Keynote stage images to monotonically ordered movie frames", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-stage-anchors-"));
+    const frameDir = path.join(dir, "frames");
+    const stageDir = path.join(dir, "stages");
+    await mkdir(frameDir, { recursive: true });
+    await mkdir(stageDir, { recursive: true });
+    const colors = [
+      [255, 0, 0, 255],
+      [255, 0, 0, 255],
+      [0, 255, 0, 255],
+      [0, 0, 255, 255],
+      [0, 0, 255, 255]
+    ];
+    const frames = [];
+    for (const [index, color] of colors.entries()) {
+      const imagePath = path.join(frameDir, `frame-${index}.png`);
+      await writeFile(imagePath, encodePng(image(4, 4, new Array(4 * 4).fill(color).flat())));
+      frames.push({ frame: index, timeMs: index * 100, imagePath });
+    }
+    const stagePaths = [
+      path.join(stageDir, "stage-1.png"),
+      path.join(stageDir, "stage-2.png"),
+      path.join(stageDir, "stage-3.png")
+    ];
+    await writeFile(stagePaths[0]!, encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat())));
+    await writeFile(stagePaths[1]!, encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat())));
+    await writeFile(stagePaths[2]!, encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat())));
+
+    const report = await createStageAnchorReport(stagePaths, frames, { sampleWidth: 2, sampleHeight: 2, passThreshold: 0.999 });
+
+    assert.equal(report.status, "pass");
+    assert.deepEqual(report.matches.map((match) => match.frame), [0, 2, 3]);
+    assert.deepEqual(report.matches.map((match) => match.timeMs), [0, 200, 300]);
+    assert.equal(report.confidentCount, 3);
+    assert.equal(report.monotonic, true);
+  });
+
+  test("keeps stage anchors local instead of jumping to later similar frames", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-stage-anchors-local-"));
+    const frameDir = path.join(dir, "frames");
+    const stageDir = path.join(dir, "stages");
+    await mkdir(frameDir, { recursive: true });
+    await mkdir(stageDir, { recursive: true });
+
+    const frames = [];
+    for (let index = 0; index < 12; index += 1) {
+      const imagePath = path.join(frameDir, `frame-${index}.png`);
+      const color = index === 0 ? [255, 0, 0, 255] : index === 1 ? [0, 250, 0, 255] : index === 2 ? [0, 0, 255, 255] : [20, 20, 20, 255];
+      await writeFile(imagePath, encodePng(image(4, 4, new Array(4 * 4).fill(color).flat())));
+      frames.push({ frame: index, timeMs: index * 100, imagePath });
+    }
+    const latePerfectGreen = path.join(frameDir, "frame-12.png");
+    await writeFile(latePerfectGreen, encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat())));
+    frames.push({ frame: 12, timeMs: 1200, imagePath: latePerfectGreen });
+
+    const stagePaths = [
+      path.join(stageDir, "stage-1.png"),
+      path.join(stageDir, "stage-2.png"),
+      path.join(stageDir, "stage-3.png")
+    ];
+    await writeFile(stagePaths[0]!, encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat())));
+    await writeFile(stagePaths[1]!, encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat())));
+    await writeFile(stagePaths[2]!, encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat())));
+
+    const report = await createStageAnchorReport(stagePaths, frames, { sampleWidth: 2, sampleHeight: 2, passThreshold: 0.98 });
+
+    assert.notEqual(report.matches[1]?.frame, 12);
+    assert.deepEqual(report.matches.map((match) => match.frame), [0, 1, 2]);
+    assert.equal(report.status, "pass");
+  });
+
+  test("does not advance the anchor cursor for low-confidence stage matches", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-stage-anchors-cursor-"));
+    const frameDir = path.join(dir, "frames");
+    const stageDir = path.join(dir, "stages");
+    await mkdir(frameDir, { recursive: true });
+    await mkdir(stageDir, { recursive: true });
+
+    const redFrame = path.join(frameDir, "frame-0.png");
+    const blueFrame = path.join(frameDir, "frame-1.png");
+    await writeFile(redFrame, encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat())));
+    await writeFile(blueFrame, encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat())));
+    const frames = [
+      { frame: 0, timeMs: 0, imagePath: redFrame },
+      { frame: 1, timeMs: 100, imagePath: blueFrame }
+    ];
+    const unmatchedStage = path.join(stageDir, "stage-1.png");
+    const redStage = path.join(stageDir, "stage-2.png");
+    await writeFile(unmatchedStage, encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat())));
+    await writeFile(redStage, encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat())));
+
+    const report = await createStageAnchorReport([unmatchedStage, redStage], frames, {
+      sampleWidth: 2,
+      sampleHeight: 2,
+      passThreshold: 0.99,
+      advanceThreshold: 0.9
+    });
+
+    assert.equal(report.status, "warning");
+    assert.equal(report.matches[0]?.confident, false);
+    assert.equal(report.matches[1]?.frame, 0);
+    assert.equal(report.matches[1]?.confident, true);
   });
 
   test("creates a frame-level fidelity report with optional per-frame diffs", async () => {

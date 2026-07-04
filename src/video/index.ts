@@ -8,6 +8,9 @@ import type { AnimationEvent, DeckIR, Slide } from "../ir/index.ts";
 import {
   aggregatePixelFidelityResults,
   comparePngFiles,
+  compareRgbaImages,
+  readPngFile,
+  type RgbaImage,
   type PixelFidelityOptions,
   type PixelFidelityResult
 } from "../report/fidelity.ts";
@@ -194,6 +197,44 @@ export interface SplitVideoSegmentsResult {
   commands: VideoSplitCommand[];
 }
 
+export interface StageAnchorFrame {
+  frame: number;
+  timeMs: number;
+  imagePath: string;
+}
+
+export interface StageAnchorMatch {
+  stageIndex: number;
+  stageImagePath: string;
+  frame: number | null;
+  timeMs: number | null;
+  score: number;
+  mismatchRatio: number | null;
+  matchedFramePath: string | null;
+  confident: boolean;
+}
+
+export interface StageAnchorReport {
+  generatedAt: string;
+  status: "pass" | "warning" | "fail";
+  stageCount: number;
+  frameCount: number;
+  matchedCount: number;
+  confidentCount: number;
+  passThreshold: number;
+  monotonic: boolean;
+  message: string;
+  matches: StageAnchorMatch[];
+}
+
+export interface StageAnchorOptions extends PixelFidelityOptions {
+  passThreshold?: number;
+  advanceThreshold?: number;
+  searchWindowFrames?: number;
+  sampleWidth?: number;
+  sampleHeight?: number;
+}
+
 export class VideoExportDependencyError extends Error {
   readonly missing: string[];
   readonly guidance: string[];
@@ -363,6 +404,98 @@ export async function comparePixelFrames(
   options: PixelFrameFidelityOptions = {}
 ): Promise<PixelFrameFidelityResult> {
   return comparePngFiles(referencePngPath, actualPngPath, options);
+}
+
+export async function createStageAnchorReport(
+  stageImagePaths: string[],
+  frames: StageAnchorFrame[],
+  options: StageAnchorOptions = {}
+): Promise<StageAnchorReport> {
+  const passThreshold = normalizeStageAnchorPassThreshold(options.passThreshold);
+  const advanceThreshold = normalizeStageAnchorAdvanceThreshold(options.advanceThreshold, passThreshold);
+  const sampleWidth = Math.max(1, Math.round(options.sampleWidth ?? 160));
+  const sampleHeight = Math.max(1, Math.round(options.sampleHeight ?? 90));
+  const sampledFrames = await Promise.all(
+    frames.map(async (frame) => ({
+      frame,
+      image: downsampleRgbaImage(await readPngFile(frame.imagePath), sampleWidth, sampleHeight)
+    }))
+  );
+  const matches: StageAnchorMatch[] = [];
+  let minFrameIndex = 0;
+  const defaultSearchWindowFrames = Math.max(4, Math.ceil(sampledFrames.length / Math.max(1, stageImagePaths.length)) + 2);
+
+  for (const [stageIndex, stageImagePath] of stageImagePaths.entries()) {
+    const stageImage = downsampleRgbaImage(await readPngFile(stageImagePath), sampleWidth, sampleHeight);
+    let best: { frameIndex: number; result: PixelFidelityResult } | undefined;
+    const maxFrameIndex = sampledFrames.length - 1;
+    const searchWindowFrames = options.searchWindowFrames === undefined ? defaultSearchWindowFrames : Math.max(0, options.searchWindowFrames);
+    const searchEnd = Number.isFinite(searchWindowFrames) ? Math.min(maxFrameIndex, minFrameIndex + searchWindowFrames) : maxFrameIndex;
+    for (let frameIndex = minFrameIndex; frameIndex <= searchEnd; frameIndex += 1) {
+      const candidate = sampledFrames[frameIndex];
+      if (!candidate) continue;
+      const result = compareRgbaImages(stageImage, candidate.image, options);
+      if (
+        !best ||
+        result.pixelFidelityScore > best.result.pixelFidelityScore ||
+        (result.pixelFidelityScore === best.result.pixelFidelityScore && result.mismatchRatio < best.result.mismatchRatio)
+      ) {
+        best = { frameIndex, result };
+      }
+    }
+
+    if (!best) {
+      matches.push({
+        stageIndex,
+        stageImagePath,
+        frame: null,
+        timeMs: null,
+        score: 0,
+        mismatchRatio: null,
+        matchedFramePath: null,
+        confident: false
+      });
+      continue;
+    }
+
+    const matchedFrame = sampledFrames[best.frameIndex]!.frame;
+    const confident = best.result.pixelFidelityScore >= passThreshold;
+    if (best.result.pixelFidelityScore >= advanceThreshold) {
+      minFrameIndex = Math.min(sampledFrames.length, best.frameIndex + 1);
+    }
+    matches.push({
+      stageIndex,
+      stageImagePath,
+      frame: matchedFrame.frame,
+      timeMs: matchedFrame.timeMs,
+      score: best.result.pixelFidelityScore,
+      mismatchRatio: best.result.mismatchRatio,
+      matchedFramePath: matchedFrame.imagePath,
+      confident
+    });
+  }
+
+  const confidentCount = matches.filter((match) => match.confident).length;
+  const matchedCount = matches.filter((match) => match.frame !== null).length;
+  const confidentMatches = matches.filter((match) => match.confident && match.timeMs !== null);
+  const monotonic = confidentMatches.every((match, index) => index === 0 || match.timeMs! >= confidentMatches[index - 1]!.timeMs!);
+  const status: StageAnchorReport["status"] =
+    matches.length === 0 || frames.length === 0 ? "fail" : confidentCount === matches.length && monotonic ? "pass" : "warning";
+  return {
+    generatedAt: new Date().toISOString(),
+    status,
+    stageCount: stageImagePaths.length,
+    frameCount: frames.length,
+    matchedCount,
+    confidentCount,
+    passThreshold,
+    monotonic,
+    message:
+      status === "pass"
+        ? "All Keynote build-stage images were confidently matched to monotonically ordered movie frames."
+        : "Stage image anchors are incomplete or low-confidence; do not use them for hybrid cutting without manual review.",
+    matches
+  };
 }
 
 export async function captureVideoFrames(
@@ -686,6 +819,34 @@ function createVideoSplitCommand(
 
 function seconds(ms: number): string {
   return (Math.max(0, ms) / 1000).toFixed(3).replace(/\.?0+$/, "");
+}
+
+function downsampleRgbaImage(image: RgbaImage, width: number, height: number): RgbaImage {
+  if (image.width === width && image.height === height) return image;
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    const sourceY = Math.min(image.height - 1, Math.floor((y / height) * image.height));
+    for (let x = 0; x < width; x += 1) {
+      const sourceX = Math.min(image.width - 1, Math.floor((x / width) * image.width));
+      const sourceOffset = (sourceY * image.width + sourceX) * 4;
+      const targetOffset = (y * width + x) * 4;
+      data[targetOffset] = image.data[sourceOffset] ?? 0;
+      data[targetOffset + 1] = image.data[sourceOffset + 1] ?? 0;
+      data[targetOffset + 2] = image.data[sourceOffset + 2] ?? 0;
+      data[targetOffset + 3] = image.data[sourceOffset + 3] ?? 255;
+    }
+  }
+  return { width, height, data };
+}
+
+function normalizeStageAnchorPassThreshold(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 0.985;
+  return Math.max(0, Math.min(1, value));
+}
+
+function normalizeStageAnchorAdvanceThreshold(value: number | undefined, passThreshold: number): number {
+  if (value === undefined || !Number.isFinite(value)) return Math.max(0.9, Math.min(passThreshold, 0.95));
+  return Math.max(0, Math.min(1, value));
 }
 
 async function executableAvailable(command: string): Promise<boolean> {

@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -18,6 +18,7 @@ import {
   exportProductBundleBaseline,
   exportProductBundleKeynote,
   inspectProductInput,
+  refreshProductBundleQa,
   type ProductBundleManifest
 } from "../../src/cli.ts";
 
@@ -34,6 +35,7 @@ describe("product bundle workflow", () => {
     const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
     const deck = JSON.parse(await readFile(path.join(bundleDir, "deck.ir.json"), "utf8"));
     const report = JSON.parse(await readFile(path.join(bundleDir, "loss-report.json"), "utf8"));
+    const productQa = JSON.parse(await readFile(path.join(bundleDir, "product-qa.json"), "utf8"));
     const videoPlan = JSON.parse(await readFile(path.join(bundleDir, "video-plan.json"), "utf8"));
     const videoStatus = JSON.parse(await readFile(path.join(bundleDir, "video-status.json"), "utf8"));
 
@@ -44,6 +46,8 @@ describe("product bundle workflow", () => {
     assert.equal(manifest.artifacts.deckIr, "deck.ir.json");
     assert.equal(manifest.artifacts.runtimeHtml, "runtime.html");
     assert.equal(manifest.artifacts.rebuiltPptx, "rebuilt.pptx");
+    assert.equal(manifest.artifacts.productQa, "product-qa.json");
+    assert.equal(manifest.artifacts.recommendedPptx, "rebuilt.pptx");
     assert.equal(manifest.artifacts.lossReport, "loss-report.json");
     assert.equal(manifest.artifacts.videoPlan, "video-plan.json");
     assert.equal(manifest.artifacts.videoStatus, "video-status.json");
@@ -51,6 +55,9 @@ describe("product bundle workflow", () => {
     assert.equal(manifest.artifacts.baselineFrameFidelity, null);
     assert.equal(manifest.slideCount, createDemoDeck().deck.slides.length);
     assert.equal(report.generatedAt.length > 0, true);
+    assert.equal(productQa.recommendedPptx, "rebuilt.pptx");
+    assert.equal(productQa.recommendedKind, "rebuilt-pptx");
+    assert.equal(productQa.candidates.some((candidate: { artifact: string }) => candidate.artifact === "rebuilt.pptx"), true);
     assert.equal(videoPlan.frames.length, bundle.videoPlan.totalFrames);
     assert.deepEqual(videoStatus.dependencies.available, bundle.videoDependencies.available);
     assert.match(await readFile(path.join(bundleDir, "runtime.html"), "utf8"), /window\.__KEYMORPH_DECK__/);
@@ -71,6 +78,7 @@ describe("product bundle workflow", () => {
       runtimeFidelity: string;
       baselineCanRun: boolean;
       downloads: Record<string, string | null>;
+      recommendedPptx: string | null;
       videoEndpoint: string;
       baselineEndpoint: string;
       keynoteEndpoint: string;
@@ -82,6 +90,9 @@ describe("product bundle workflow", () => {
     assert.equal(response.runtimeFidelity, "ir-reconstructed");
     assert.equal(response.baselineCanRun, false);
     assert.equal(response.downloads.source, "/demo/out/jobs/api-job/source.ir.json");
+    assert.equal(response.recommendedPptx, "/demo/out/jobs/api-job/rebuilt.pptx");
+    assert.equal(response.downloads.recommendedPptx, "/demo/out/jobs/api-job/rebuilt.pptx");
+    assert.equal(response.downloads.productQa, "/demo/out/jobs/api-job/product-qa.json");
     assert.equal(response.downloads.videoPlan, "/demo/out/jobs/api-job/video-plan.json");
     assert.equal(response.downloads.videoStatus, "/demo/out/jobs/api-job/video-status.json");
     assert.equal(response.downloads.hybridPptx, null);
@@ -121,11 +132,30 @@ describe("product bundle workflow", () => {
     assert.equal(manifest.keynote.available, false);
   });
 
+  test("refreshes product QA for an existing bundle", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-qa-refresh-"));
+    const inputPath = path.join(dir, "source.ir.json");
+    const bundleDir = path.join(dir, "bundle");
+    await writeFile(inputPath, `${JSON.stringify(createDemoDeck(), null, 2)}\n`, "utf8");
+    await createProductBundle(inputPath, bundleDir, { jobId: "qa-refresh-job" });
+
+    const result = await refreshProductBundleQa(bundleDir);
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+
+    assert.equal(result.reportPath, path.join(bundleDir, "product-qa.json"));
+    assert.equal(result.report.recommendedPptx, "rebuilt.pptx");
+    assert.equal(manifest.artifacts.recommendedPptx, "rebuilt.pptx");
+    assert.equal(manifest.productQa.recommendedPptx, "rebuilt.pptx");
+  });
+
   test("uses Keynote movie export as the main runtime when automation is allowed", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-keynote-movie-"));
     const inputPath = path.join(dir, "source.key");
     const bundleDir = path.join(dir, "bundle");
     await writeFile(inputPath, "stub keynote package", "utf8");
+
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
 
     const bundle = await createProductBundle(inputPath, bundleDir, {
       jobId: "keynote-movie-job",
@@ -135,6 +165,12 @@ describe("product bundle workflow", () => {
       },
       keynoteMovieExport: async (_keynotePath, moviePath) => {
         await writeFile(moviePath, "stub movie", "utf8");
+      },
+      keynoteBuildStageImageExport: async (_keynotePath, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(path.join(outputDir, "stage-001.png"), redPoster);
+        await writeFile(path.join(outputDir, "stage-002.png"), bluePoster);
+        await writeFile(path.join(outputDir, "stage-003.png"), redPoster);
       },
       segmentVideoSplit: async (inputMoviePath, segments, outputDir) => {
         await mkdir(outputDir, { recursive: true });
@@ -185,6 +221,9 @@ describe("product bundle workflow", () => {
     const bundleDir = path.join(dir, "bundle");
     await writeFile(inputPath, "stub keynote package", "utf8");
 
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
+
     const bundle = await createProductBundle(inputPath, bundleDir, {
       jobId: "segmented-job",
       allowKeynoteAutomation: true,
@@ -212,28 +251,42 @@ describe("product bundle workflow", () => {
         return { commands };
       },
       segmentPosterCreate: async (_videoPath, _durationMs, outputDir, id) => {
-        const posterPath = path.join(outputDir, `${id}.png`);
-        await writeFile(posterPath, pngBytes(1280, 720));
-        return posterPath;
+        const startPosterPath = path.join(outputDir, `${id}-start.png`);
+        const endPosterPath = path.join(outputDir, `${id}-end.png`);
+        await writeFile(startPosterPath, redPoster);
+        await writeFile(endPosterPath, bluePoster);
+        return [startPosterPath, endPosterPath];
       }
     });
 
     const response = createProductApiResponse(bundle, "/demo/out/jobs/segmented-job") as { downloads: Record<string, string | null> };
     const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+    const productQa = JSON.parse(await readFile(path.join(bundleDir, "product-qa.json"), "utf8"));
 
     assert.equal(manifest.artifacts.segmentPlan, "segment-plan.json");
     assert.equal(manifest.artifacts.segmentedPptx, "segmented.pptx");
-    assert.equal(manifest.artifacts.staticStepsPptx, "static-steps.pptx");
+    assert.equal(manifest.artifacts.keynoteBuildStages, null);
+    assert.equal(manifest.artifacts.staticStepsPptx, null);
     assert.equal(manifest.artifacts.hybridPptx, "hybrid.pptx");
+    assert.equal(manifest.artifacts.productQa, "product-qa.json");
+    assert.equal(manifest.artifacts.recommendedPptx, "hybrid.pptx");
+    assert.equal(manifest.productQa.recommendedPptx, "hybrid.pptx");
+    assert.equal(productQa.recommendedPptx, "hybrid.pptx");
+    assert.equal(productQa.checks.buildStageImageCount, 0);
+    assert.equal(productQa.checks.hasKeynoteBuildStages, false);
+    assert.equal(productQa.checks.denseStaticFrameCount, 0);
+    assert.equal(productQa.candidates.some((candidate: { artifact: string; mediaCount: number }) => candidate.artifact === "segmented.pptx" && candidate.mediaCount > 0), true);
     assert.equal(response.downloads.segmentedPptx, "/demo/out/jobs/segmented-job/segmented.pptx");
     assert.equal(response.downloads.hybridPptx, "/demo/out/jobs/segmented-job/hybrid.pptx");
-    assert.equal(response.downloads.staticStepsPptx, "/demo/out/jobs/segmented-job/static-steps.pptx");
+    assert.equal(response.downloads.anchoredHybridPptx, null);
+    assert.equal(response.downloads.recommendedPptx, "/demo/out/jobs/segmented-job/hybrid.pptx");
+    assert.equal(response.downloads.productQa, "/demo/out/jobs/segmented-job/product-qa.json");
+    assert.equal(response.downloads.staticStepsPptx, null);
     assert.ok((await stat(path.join(bundleDir, "segmented.pptx"))).size > 0);
     assert.ok((await stat(path.join(bundleDir, "hybrid.pptx"))).size > 0);
-    assert.ok((await stat(path.join(bundleDir, "static-steps.pptx"))).size > 0);
   });
 
-  test("keeps hybrid PPTX v5-compatible by preserving full videos and only meaningful holds", async () => {
+  test("keeps hybrid PPTX v5-compatible with boundary stills around full videos", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-hybrid-v5-"));
     const inputPath = path.join(dir, "source.key");
     const bundleDir = path.join(dir, "bundle");
@@ -270,13 +323,11 @@ describe("product bundle workflow", () => {
         };
       },
       segmentPosterCreate: async (_videoPath, _durationMs, outputDir, id) => {
-        const firstPosterPath = path.join(outputDir, `${id}-red-1.png`);
-        const duplicatePosterPath = path.join(outputDir, `${id}-red-2.png`);
-        const finalPosterPath = path.join(outputDir, `${id}-blue.png`);
-        await writeFile(firstPosterPath, redPoster);
-        await writeFile(duplicatePosterPath, redPoster);
-        await writeFile(finalPosterPath, bluePoster);
-        return [firstPosterPath, duplicatePosterPath, finalPosterPath];
+        const startPosterPath = path.join(outputDir, `${id}-start.png`);
+        const endPosterPath = path.join(outputDir, `${id}-end.png`);
+        await writeFile(startPosterPath, redPoster);
+        await writeFile(endPosterPath, bluePoster);
+        return [startPosterPath, endPosterPath];
       }
     });
 
@@ -289,6 +340,352 @@ describe("product bundle workflow", () => {
     assert.equal(videoSlides.length, 1);
     assert.equal(holdSlides.length, 2);
     assert.equal(hybrid.deck.slides.length, 3);
+  });
+
+  test("uses Keynote all-stage images as hybrid hold-state boundaries", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-stage-images-"));
+    const inputPath = path.join(dir, "source.key");
+    const bundleDir = path.join(dir, "bundle");
+    await writeFile(inputPath, "stub keynote package", "utf8");
+
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const greenPoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
+
+    const bundle = await createProductBundle(inputPath, bundleDir, {
+      jobId: "stage-images-job",
+      allowKeynoteAutomation: true,
+      keynoteBridgeExport: async (_keynotePath, pptxPath) => {
+        await exportIrToPptx(createDemoDeck(), pptxPath);
+      },
+      keynoteMovieExport: async (_keynotePath, moviePath) => {
+        await writeFile(moviePath, "stub movie", "utf8");
+      },
+      keynoteBuildStageImageExport: async (_keynotePath, outputDir, options) => {
+        await mkdir(outputDir, { recursive: true });
+        assert.equal(options.width, 2560);
+        assert.equal(options.height, 1440);
+        await writeFile(path.join(outputDir, "stage-001.png"), redPoster);
+        await writeFile(path.join(outputDir, "stage-002.png"), greenPoster);
+        await writeFile(path.join(outputDir, "stage-003.png"), bluePoster);
+      },
+      segmentVideoSplit: async (inputMoviePath, segments, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        const commands = [];
+        for (const segment of segments.slice(0, 2)) {
+          const outputPath = path.join(outputDir, segment.outputName);
+          await writeFile(outputPath, mp4Bytes());
+          commands.push({
+            tool: "ffmpeg" as const,
+            command: "ffmpeg",
+            args: [],
+            inputPath: inputMoviePath,
+            outputPath,
+            segment
+          });
+        }
+        return { commands };
+      },
+      segmentPosterCreate: async (_videoPath, _durationMs, outputDir, id) => {
+        const posterPath = path.join(outputDir, `${id}-poster.png`);
+        await writeFile(posterPath, redPoster);
+        return posterPath;
+      }
+    });
+
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+    const hybrid = await parsePptxToIr(bundle.paths.hybridPptx);
+    const videoSlides = hybrid.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "media"));
+    const holdSlides = hybrid.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "image"));
+
+    assert.equal(manifest.artifacts.keynoteBuildStages, "keynote-build-stages");
+    assert.equal(manifest.artifacts.staticStepsPptx, "static-steps.pptx");
+    assert.equal(manifest.productQa.checks.buildStageImageCount, 3);
+    assert.equal(videoSlides.length, 2);
+    assert.equal(holdSlides.length, 3);
+    assert.equal(hybrid.deck.slides.length, 5);
+    const staticStages = await parsePptxToIr(bundle.paths.staticStepsPptx);
+    assert.equal(staticStages.deck.slides.length, 3);
+  });
+
+  test("creates an anchored hybrid PPTX when Keynote stage images match movie frames", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-anchored-hybrid-"));
+    const inputPath = path.join(dir, "source.key");
+    const bundleDir = path.join(dir, "bundle");
+    await writeFile(inputPath, "stub keynote package", "utf8");
+
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const greenPoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
+
+    const bundle = await createProductBundle(inputPath, bundleDir, {
+      jobId: "anchored-hybrid-job",
+      allowKeynoteAutomation: true,
+      stageAnchorFps: 10,
+      stageAnchorPassThreshold: 0.999,
+      keynoteBridgeExport: async (_keynotePath, pptxPath) => {
+        await exportIrToPptx(createDemoDeck(), pptxPath);
+      },
+      keynoteMovieExport: async (_keynotePath, moviePath) => {
+        await writeFile(moviePath, "stub movie", "utf8");
+      },
+      keynoteBuildStageImageExport: async (_keynotePath, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(path.join(outputDir, "stage-001.png"), redPoster);
+        await writeFile(path.join(outputDir, "stage-002.png"), greenPoster);
+        await writeFile(path.join(outputDir, "stage-003.png"), bluePoster);
+      },
+      stageAnchorFrameExport: async (_deck, _moviePath, framesDir) => {
+        await mkdir(framesDir, { recursive: true });
+        const paths = [
+          path.join(framesDir, "frame-000000.png"),
+          path.join(framesDir, "frame-000002.png"),
+          path.join(framesDir, "frame-000003.png")
+        ];
+        await writeFile(paths[0]!, redPoster);
+        await writeFile(paths[1]!, greenPoster);
+        await writeFile(paths[2]!, bluePoster);
+        return [
+          { frame: 0, timeMs: 0, imagePath: paths[0]! },
+          { frame: 2, timeMs: 200, imagePath: paths[1]! },
+          { frame: 3, timeMs: 300, imagePath: paths[2]! }
+        ];
+      },
+      segmentVideoSplit: async (inputMoviePath, segments, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        const commands = [];
+        for (const segment of segments) {
+          const outputPath = path.join(outputDir, segment.outputName);
+          await writeFile(outputPath, mp4Bytes());
+          commands.push({
+            tool: "ffmpeg" as const,
+            command: "ffmpeg",
+            args: [],
+            inputPath: inputMoviePath,
+            outputPath,
+            segment
+          });
+        }
+        return { commands };
+      },
+      segmentPosterCreate: async (_videoPath, _durationMs, outputDir, id) => {
+        const posterPath = path.join(outputDir, `${id}-poster.png`);
+        await writeFile(posterPath, redPoster);
+        return posterPath;
+      }
+    });
+
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+    const report = JSON.parse(await readFile(path.join(bundleDir, "stage-anchor-report.json"), "utf8"));
+    const anchored = await parsePptxToIr(bundle.paths.anchoredHybridPptx);
+    const response = createProductApiResponse(bundle, "/demo/out/jobs/anchored-hybrid-job") as { downloads: Record<string, string | null>; recommendedPptx: string | null };
+
+    assert.equal(manifest.artifacts.stageAnchorReport, "stage-anchor-report.json");
+    assert.equal(manifest.artifacts.anchoredHybridPptx, "anchored-hybrid.pptx");
+    assert.equal(manifest.artifacts.recommendedPptx, "anchored-hybrid.pptx");
+    assert.equal(manifest.productQa.recommendedKind, "anchored-hybrid-pptx");
+    assert.equal(manifest.productQa.checks.hasStageAnchorReport, true);
+    assert.equal(manifest.productQa.checks.hasAnchoredHybridPptx, true);
+    assert.equal(report.status, "pass");
+    assert.deepEqual(report.matches.map((match: { timeMs: number }) => match.timeMs), [0, 200, 300]);
+    assert.equal(anchored.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "media")).length, 2);
+    assert.equal(anchored.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "image")).length, 3);
+    assert.equal(response.downloads.stageAnchorReport, "/demo/out/jobs/anchored-hybrid-job/stage-anchor-report.json");
+    assert.equal(response.downloads.anchoredHybridPptx, "/demo/out/jobs/anchored-hybrid-job/anchored-hybrid.pptx");
+    assert.equal(response.recommendedPptx, "/demo/out/jobs/anchored-hybrid-job/anchored-hybrid.pptx");
+  });
+
+  test("creates stage anchors through the per-frame fallback extractor when ffmpeg is unavailable", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-anchor-fallback-"));
+    const inputPath = path.join(dir, "source.key");
+    const bundleDir = path.join(dir, "bundle");
+    await writeFile(inputPath, "stub keynote package", "utf8");
+
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const greenPoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
+    const movieBytes = concat([
+      isoBmffBox("ftyp", new Uint8Array([109, 112, 52, 50, 0, 0, 0, 0, 109, 112, 52, 50])),
+      isoBmffBox("moov", isoBmffBox("mvhd", isoMovieHeaderBytes({ timescale: 10, duration: 4 })))
+    ]);
+    const fallbackFrames: number[] = [];
+
+    await createProductBundle(inputPath, bundleDir, {
+      jobId: "anchor-fallback-job",
+      allowKeynoteAutomation: true,
+      stageAnchorFps: 10,
+      stageAnchorPassThreshold: 0.999,
+      video: { ffmpegPath: "keymorph-missing-ffmpeg" },
+      keynoteBridgeExport: async (_keynotePath, pptxPath) => {
+        await exportIrToPptx(createDemoDeck(), pptxPath);
+      },
+      keynoteMovieExport: async (_keynotePath, moviePath) => {
+        await writeFile(moviePath, movieBytes);
+      },
+      keynoteBuildStageImageExport: async (_keynotePath, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(path.join(outputDir, "stage-001.png"), redPoster);
+        await writeFile(path.join(outputDir, "stage-002.png"), greenPoster);
+        await writeFile(path.join(outputDir, "stage-003.png"), bluePoster);
+      },
+      stageAnchorFrameExtractor: async (_moviePath, frame) => {
+        fallbackFrames.push(frame.frame);
+        if (frame.frame === 0) {
+          await writeFile(frame.imagePath, redPoster);
+          return frame.imagePath;
+        }
+        if (frame.frame === 1) {
+          await writeFile(frame.imagePath, greenPoster);
+          return frame.imagePath;
+        }
+        if (frame.frame === 2) {
+          await writeFile(frame.imagePath, bluePoster);
+          return frame.imagePath;
+        }
+        return undefined;
+      },
+      segmentVideoSplit: async (inputMoviePath, segments, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        const commands = [];
+        for (const segment of segments) {
+          const outputPath = path.join(outputDir, segment.outputName);
+          await writeFile(outputPath, mp4Bytes());
+          commands.push({ tool: "ffmpeg" as const, command: "ffmpeg", args: [], inputPath: inputMoviePath, outputPath, segment });
+        }
+        return { commands };
+      }
+    });
+
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+    const report = JSON.parse(await readFile(path.join(bundleDir, "stage-anchor-report.json"), "utf8"));
+
+    assert.ok(fallbackFrames.length > 3);
+    assert.deepEqual(fallbackFrames.slice(0, 3), [0, 1, 2]);
+    assert.equal(manifest.artifacts.stageAnchorReport, "stage-anchor-report.json");
+    assert.equal(manifest.artifacts.anchoredHybridPptx, "anchored-hybrid.pptx");
+    assert.equal(manifest.productQa.recommendedKind, "anchored-hybrid-pptx");
+    assert.deepEqual(report.matches.map((match: { frame: number }) => match.frame), [0, 1, 2]);
+  });
+
+  test("does not recommend legacy hybrid PPTX when stage-anchor matching fails", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-anchor-warning-"));
+    const inputPath = path.join(dir, "source.key");
+    const bundleDir = path.join(dir, "bundle");
+    await writeFile(inputPath, "stub keynote package", "utf8");
+
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const greenPoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 255, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
+
+    const bundle = await createProductBundle(inputPath, bundleDir, {
+      jobId: "anchor-warning-job",
+      allowKeynoteAutomation: true,
+      stageAnchorPassThreshold: 0.999,
+      keynoteBridgeExport: async (_keynotePath, pptxPath) => {
+        await exportIrToPptx(createDemoDeck(), pptxPath);
+      },
+      keynoteMovieExport: async (_keynotePath, moviePath) => {
+        await writeFile(moviePath, "stub movie", "utf8");
+      },
+      keynoteBuildStageImageExport: async (_keynotePath, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(path.join(outputDir, "stage-001.png"), redPoster);
+        await writeFile(path.join(outputDir, "stage-002.png"), greenPoster);
+        await writeFile(path.join(outputDir, "stage-003.png"), bluePoster);
+      },
+      stageAnchorFrameExport: async (_deck, _moviePath, framesDir) => {
+        await mkdir(framesDir, { recursive: true });
+        const paths = [path.join(framesDir, "frame-000000.png"), path.join(framesDir, "frame-000001.png"), path.join(framesDir, "frame-000002.png")];
+        await writeFile(paths[0]!, redPoster);
+        await writeFile(paths[1]!, redPoster);
+        await writeFile(paths[2]!, redPoster);
+        return [
+          { frame: 0, timeMs: 0, imagePath: paths[0]! },
+          { frame: 1, timeMs: 100, imagePath: paths[1]! },
+          { frame: 2, timeMs: 200, imagePath: paths[2]! }
+        ];
+      },
+      segmentVideoSplit: async (inputMoviePath, segments, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        const commands = [];
+        for (const segment of segments.slice(0, 2)) {
+          const outputPath = path.join(outputDir, segment.outputName);
+          await writeFile(outputPath, mp4Bytes());
+          commands.push({ tool: "ffmpeg" as const, command: "ffmpeg", args: [], inputPath: inputMoviePath, outputPath, segment });
+        }
+        return { commands };
+      }
+    });
+
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+    const report = JSON.parse(await readFile(path.join(bundleDir, "stage-anchor-report.json"), "utf8"));
+
+    assert.equal(report.status, "warning");
+    assert.equal(manifest.artifacts.hybridPptx, "hybrid.pptx");
+    assert.equal(manifest.artifacts.anchoredHybridPptx, null);
+    assert.equal(manifest.artifacts.recommendedPptx, "segmented.pptx");
+    assert.equal(manifest.productQa.recommendedKind, "segmented-pptx");
+    assert.equal(bundle.manifest.artifacts.recommendedPptx, "segmented.pptx");
+  });
+
+  test("does not align Keynote all-stage images when boundary count mismatches video segments", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-stage-mismatch-"));
+    const inputPath = path.join(dir, "source.key");
+    const bundleDir = path.join(dir, "bundle");
+    await writeFile(inputPath, "stub keynote package", "utf8");
+
+    const redPoster = encodePng(image(4, 4, new Array(4 * 4).fill([255, 0, 0, 255]).flat()));
+    const bluePoster = encodePng(image(4, 4, new Array(4 * 4).fill([0, 0, 255, 255]).flat()));
+
+    const bundle = await createProductBundle(inputPath, bundleDir, {
+      jobId: "stage-mismatch-job",
+      allowKeynoteAutomation: true,
+      keynoteBridgeExport: async (_keynotePath, pptxPath) => {
+        await exportIrToPptx(createDemoDeck(), pptxPath);
+      },
+      keynoteMovieExport: async (_keynotePath, moviePath) => {
+        await writeFile(moviePath, "stub movie", "utf8");
+      },
+      keynoteBuildStageImageExport: async (_keynotePath, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(path.join(outputDir, "stage-001.png"), redPoster);
+        await writeFile(path.join(outputDir, "stage-002.png"), bluePoster);
+      },
+      segmentVideoSplit: async (inputMoviePath, segments, outputDir) => {
+        await mkdir(outputDir, { recursive: true });
+        const commands = [];
+        for (const segment of segments.slice(0, 2)) {
+          const outputPath = path.join(outputDir, segment.outputName);
+          await writeFile(outputPath, mp4Bytes());
+          commands.push({
+            tool: "ffmpeg" as const,
+            command: "ffmpeg",
+            args: [],
+            inputPath: inputMoviePath,
+            outputPath,
+            segment
+          });
+        }
+        return { commands };
+      },
+      segmentPosterCreate: async (_videoPath, _durationMs, outputDir, id) => {
+        const startPosterPath = path.join(outputDir, `${id}-start.png`);
+        const endPosterPath = path.join(outputDir, `${id}-end.png`);
+        await writeFile(startPosterPath, redPoster);
+        await writeFile(endPosterPath, bluePoster);
+        return [startPosterPath, endPosterPath];
+      }
+    });
+
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+    assert.equal(manifest.productQa.status, "warning");
+    assert.equal(manifest.artifacts.staticStepsPptx, "static-steps.pptx");
+    assert.equal(manifest.artifacts.hybridPptx, null);
+    assert.equal(manifest.artifacts.recommendedPptx, "segmented.pptx");
+    assert.equal(manifest.productQa.checks.buildStageImageCount, 2);
+    assert.match(manifest.productQa.message, /segmented\.pptx/);
+    const staticStages = await parsePptxToIr(bundle.paths.staticStepsPptx);
+    assert.equal(staticStages.deck.slides.length, 2);
   });
 
   test("materializes used native Keynote package images into bundle-local runtime assets", async () => {
@@ -622,6 +1019,26 @@ describe("product bundle workflow", () => {
     assert.equal(manifest.artifacts.runtimeHtml, "runtime.html");
   });
 
+  test("CLI convert auto-discovers a local ffmpeg-static binary", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "keymorph-product-cli-ffmpeg-"));
+    const inputPath = path.join(dir, "source.ir.json");
+    const bundleDir = path.join(dir, "cli-bundle");
+    const ffmpegPath = path.join(dir, "node_modules", "ffmpeg-static", "ffmpeg");
+    await mkdir(path.dirname(ffmpegPath), { recursive: true });
+    await writeFile(ffmpegPath, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(ffmpegPath, 0o755);
+    await writeFile(inputPath, `${JSON.stringify(createDemoDeck(), null, 2)}\n`, "utf8");
+
+    await execFileAsync(process.execPath, ["--experimental-transform-types", path.resolve("src/cli.ts"), "convert", inputPath, bundleDir], {
+      cwd: dir,
+      timeout: 30000
+    });
+    const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
+
+    assert.equal(manifest.video.dependencies.available.ffmpeg, true);
+    assert.equal(manifest.video.dependencies.missing.includes("ffmpeg"), false);
+  });
+
   test("dev UI includes Simplified and Traditional Chinese language options", async () => {
     const source = await readFile(path.resolve("scripts/dev.mjs"), "utf8");
 
@@ -637,13 +1054,22 @@ describe("product bundle workflow", () => {
     assert.match(source, /Keynote 基準對比需要原始 \.key 來源檔/);
     assert.match(source, /下载高清丝滑动画 PPTX/);
     assert.match(source, /下載高清流暢動畫 PPTX/);
+    assert.match(source, /下载推荐 PPTX/);
+    assert.match(source, /下載推薦 PPTX/);
+    assert.match(source, /下载锚点动画\+定格 PPTX/);
+    assert.match(source, /下載錨點動畫\+定格 PPTX/);
     assert.match(source, /下载动画\+定格混合 PPTX/);
     assert.match(source, /下載動畫\+定格混合 PPTX/);
     assert.match(source, /下载兜底静态步骤 PPTX/);
     assert.match(source, /下載備用靜態步驟 PPTX/);
+    assert.match(source, /下载阶段锚点报告/);
+    assert.match(source, /下載階段錨點報告/);
+    assert.match(source, /downloadLink\(result\.downloads\.recommendedPptx, t\('downloadRecommendedPptx'\)\)/);
+    assert.match(source, /downloadLink\(result\.downloads\.anchoredHybridPptx, t\('downloadAnchoredHybridPptx'\)\)/);
     assert.match(source, /downloadLink\(result\.downloads\.segmentedPptx, t\('downloadSegmentedPptx'\)\)/);
     assert.match(source, /downloadLink\(result\.downloads\.hybridPptx, t\('downloadHybridPptx'\)\)/);
     assert.match(source, /downloadLink\(result\.downloads\.staticStepsPptx, t\('downloadStaticStepsPptx'\)\)/);
+    assert.match(source, /downloadLink\(result\.downloads\.stageAnchorReport, t\('downloadStageAnchorReport'\)\)/);
     assert.match(source, /pruneOldJobs\(jobId, 2\)/);
     assert.match(source, /baselineCanRun/);
     assert.match(source, /renderBaseline" type="button"' \+ \(baselineCanRun \? '' : ' disabled'\)/);
@@ -702,6 +1128,24 @@ function pngBytes(width = 1, height = 1): Uint8Array {
 
 function mp4Bytes(): Uint8Array {
   return new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50, 0, 0, 0, 0, 109, 112, 52, 50]);
+}
+
+function isoBmffBox(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + payload.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.byteLength, false);
+  out.set(new TextEncoder().encode(type).slice(0, 4), 4);
+  out.set(payload, 8);
+  return out;
+}
+
+function isoMovieHeaderBytes(input: { timescale: number; duration: number }): Uint8Array {
+  const payload = new Uint8Array(100);
+  const view = new DataView(payload.buffer);
+  view.setUint8(0, 0);
+  view.setUint32(12, input.timescale, false);
+  view.setUint32(16, input.duration, false);
+  return payload;
 }
 
 function jpegBytes(width: number, height: number): Uint8Array {

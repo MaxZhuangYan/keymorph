@@ -414,12 +414,15 @@ function renderAppHtml() {
         runtimeKeynoteMovie: 'Keynote rendered movie',
         downloadHtml: 'Download HTML Runtime',
         downloadPptx: 'Download PPTX',
+        downloadRecommendedPptx: 'Download recommended PPTX',
+        downloadAnchoredHybridPptx: 'Download anchored animation + hold PPTX',
         downloadSegmentedPptx: 'Download smooth animated PPTX',
         downloadHybridPptx: 'Download hybrid video + hold PPTX',
         downloadStaticStepsPptx: 'Download fallback static-step PPTX',
         exportKeynote: 'Export Keynote',
         downloadIr: 'Download IR',
         downloadReport: 'Download report',
+        downloadStageAnchorReport: 'Download stage-anchor report',
         renderMp4: 'Render MP4',
         downloadVideoStatus: 'Download video status',
         openRenderedFrames: 'Open rendered frames',
@@ -496,12 +499,15 @@ function renderAppHtml() {
         runtimeKeynoteMovie: 'Keynote 渲染影片',
         downloadHtml: '下载 HTML 运行时',
         downloadPptx: '下载 PPTX',
+        downloadRecommendedPptx: '下载推荐 PPTX',
+        downloadAnchoredHybridPptx: '下载锚点动画+定格 PPTX',
         downloadSegmentedPptx: '下载高清丝滑动画 PPTX',
         downloadHybridPptx: '下载动画+定格混合 PPTX',
         downloadStaticStepsPptx: '下载兜底静态步骤 PPTX',
         exportKeynote: '导出 Keynote',
         downloadIr: '下载 IR',
         downloadReport: '下载报告',
+        downloadStageAnchorReport: '下载阶段锚点报告',
         renderMp4: '渲染 MP4',
         downloadVideoStatus: '下载视频状态',
         openRenderedFrames: '打开渲染帧',
@@ -578,12 +584,15 @@ function renderAppHtml() {
         runtimeKeynoteMovie: 'Keynote 渲染影片',
         downloadHtml: '下載 HTML 執行時',
         downloadPptx: '下載 PPTX',
+        downloadRecommendedPptx: '下載推薦 PPTX',
+        downloadAnchoredHybridPptx: '下載錨點動畫+定格 PPTX',
         downloadSegmentedPptx: '下載高清流暢動畫 PPTX',
         downloadHybridPptx: '下載動畫+定格混合 PPTX',
         downloadStaticStepsPptx: '下載備用靜態步驟 PPTX',
         exportKeynote: '匯出 Keynote',
         downloadIr: '下載 IR',
         downloadReport: '下載報告',
+        downloadStageAnchorReport: '下載階段錨點報告',
         renderMp4: '渲染 MP4',
         downloadVideoStatus: '下載影片狀態',
         openRenderedFrames: '開啟渲染影格',
@@ -759,11 +768,14 @@ function renderAppHtml() {
           '<div class="action-title"><span>' + t('downloadsTitle') + '</span></div>' +
           '<div class="link-row">' +
             downloadLink(result.downloads.html, t('downloadHtml'), true) +
+            downloadLink(result.downloads.recommendedPptx, t('downloadRecommendedPptx')) +
+            downloadLink(result.downloads.anchoredHybridPptx, t('downloadAnchoredHybridPptx')) +
             downloadLink(result.downloads.pptx, t('downloadPptx')) +
             downloadLink(result.downloads.segmentedPptx, t('downloadSegmentedPptx')) +
             downloadLink(result.downloads.hybridPptx, t('downloadHybridPptx')) +
             downloadLink(result.downloads.staticStepsPptx, t('downloadStaticStepsPptx')) +
             downloadLink(result.downloads.ir, t('downloadIr')) +
+            downloadLink(result.downloads.stageAnchorReport, t('downloadStageAnchorReport')) +
             downloadLink(result.downloads.report, t('downloadReport')) +
           '</div>' +
         '</div>' +

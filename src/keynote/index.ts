@@ -50,6 +50,14 @@ export interface KeynoteHtmlExportOptions {
   allowAutomation?: boolean;
 }
 
+export type KeynoteImageExportFormat = "PNG" | "JPEG" | "TIFF";
+
+export interface KeynoteBuildStageImageExportOptions extends KeynoteAutomationOptions {
+  format?: KeynoteImageExportFormat;
+  width?: number;
+  height?: number;
+}
+
 export type KeynoteMovieExportFormat = "360p" | "540p" | "720p" | "1080p" | "2160p" | "native";
 export type KeynoteMovieCodec =
   | "h264"
@@ -204,6 +212,35 @@ end tell
 `, options);
 }
 
+export async function exportKeynoteBuildStageImages(
+  keynotePath: string,
+  outputDir: string,
+  options: KeynoteBuildStageImageExportOptions = {}
+): Promise<void> {
+  await assertReadableFile(keynotePath, "Input Keynote file");
+  assertAutomationAllowed(options);
+  const resolvedOutputDir = path.resolve(outputDir);
+  await rm(resolvedOutputDir, { recursive: true, force: true });
+  await mkdir(resolvedOutputDir, { recursive: true });
+  const format = keynoteImageFormatToken(options.format ?? "PNG");
+  const resizeScript =
+    options.width && options.height
+      ? `
+    set width of theDocument to ${validatePositiveInteger(options.width, "width")}
+    set height of theDocument to ${validatePositiveInteger(options.height, "height")}`
+      : "";
+  await runAppleScript(`
+set inputFile to POSIX file "${escapeAppleScriptString(path.resolve(keynotePath))}"
+set outputFolder to POSIX file "${escapeAppleScriptString(resolvedOutputDir)}"
+tell application "Keynote"
+  activate
+  set theDocument to open inputFile${resizeScript}
+  export theDocument to outputFolder as slide images with properties {image format:${format}, all stages:true}
+  close theDocument saving no
+end tell
+`, options);
+}
+
 export async function exportKeynoteToMovie(keynotePath: string, moviePath: string, options: KeynoteMovieExportOptions = {}): Promise<void> {
   await assertReadableFile(keynotePath, "Input Keynote file");
   assertAutomationAllowed(options);
@@ -353,6 +390,13 @@ function validateAutomationTimeout(value: number, name: string): number {
   return Math.floor(value);
 }
 
+function validatePositiveInteger(value: number, name: string): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive number.`);
+  }
+  return Math.floor(value);
+}
+
 async function assertReadableFile(filePath: string, label: string): Promise<void> {
   try {
     await access(filePath);
@@ -387,6 +431,17 @@ function keynoteMovieFormatToken(format: KeynoteMovieExportFormat): string {
       return "format2160p";
     case "native":
       return "native size";
+  }
+}
+
+function keynoteImageFormatToken(format: KeynoteImageExportFormat): string {
+  switch (format) {
+    case "PNG":
+      return "PNG";
+    case "JPEG":
+      return "JPEG";
+    case "TIFF":
+      return "TIFF";
   }
 }
 
