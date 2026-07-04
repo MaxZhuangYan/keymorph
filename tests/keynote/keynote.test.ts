@@ -1699,6 +1699,39 @@ describe("Keynote bridge", () => {
     assert.equal(events[0]?.metadata?.nativeBuildTimingRawField6, 1);
     assert.deepEqual(deck.deck.slides[0]?.timeline?.dependencyGraph?.edges ?? [], []);
     assert.equal(deck.deck.slides[0]?.metadata?.nativeBuildAnimationUnresolvedCount, 1);
+    assert.equal(deck.deck.slides[0]?.timeline?.metadata?.nativeBuildTimingMarkerCount, 2);
+    const markers = deck.deck.slides[0]?.timeline?.metadata?.nativeBuildTimingMarkers as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      markers.map((marker) => ({
+        targetNativeId: marker.targetNativeId,
+        targetEvidenceKind: marker.targetEvidenceKind,
+        targetArchiveMessageType: marker.targetArchiveMessageType,
+        startMs: marker.startMs,
+        durationMs: marker.durationMs,
+        endMs: marker.endMs,
+        resolved: marker.resolved
+      })),
+      [
+        {
+          targetNativeId: "999",
+          targetEvidenceKind: undefined,
+          targetArchiveMessageType: undefined,
+          startMs: 0,
+          durationMs: 1000,
+          endMs: 1000,
+          resolved: false
+        },
+        {
+          targetNativeId: "111",
+          targetEvidenceKind: "typedVisual",
+          targetArchiveMessageType: 3005,
+          startMs: 1000,
+          durationMs: 1000,
+          endMs: 2000,
+          resolved: true
+        }
+      ]
+    );
   });
 
   test("derives native timing start relation from raw type 153 flags", async () => {

@@ -626,6 +626,11 @@ export async function parseNativeKeynoteToIr(keynotePath: string): Promise<DeckI
     (total, slide) => total + Number(slide.metadata?.nativeTypedVisualRecordCount ?? 0),
     0
   );
+  const totalNativeBuildTimingMarkerCount = slides.reduce(
+    (total, slide) => total + Number(slide.metadata?.nativeBuildTimingMarkerCount ?? 0),
+    0
+  );
+  const nativeBuildTargetEvidenceKindCounts = countNativeBuildTargetEvidenceKinds(slides);
   const unresolvedNativeBuildRecordCount = slides.reduce(
     (total, slide) => total + Number(slide.metadata?.nativeBuildAnimationUnresolvedCount ?? 0),
     0
@@ -657,6 +662,8 @@ export async function parseNativeKeynoteToIr(keynotePath: string): Promise<DeckI
       buildRecordCount: totalNativeBuildRecordCount,
       buildTimingRecordCount: totalNativeBuildTimingRecordCount,
       typedVisualRecordCount: totalNativeTypedVisualRecordCount,
+      buildTimingMarkerCount: totalNativeBuildTimingMarkerCount,
+      buildTargetEvidenceKindCounts: nativeBuildTargetEvidenceKindCounts,
       recoveredBuildRecordCount: recoveredNativeBuildRecordCount,
       recoveredBuildAnimationCount: recoveredNativeBuildAnimationCount,
       recoveredCharacterBuildAnimationCount,
@@ -753,7 +760,7 @@ export async function parseNativeKeynoteToIr(keynotePath: string): Promise<DeckI
             area: "animation" as const,
             description:
               `Decoded ${totalNativeBuildRecordCount} Keynote build record(s), but ${unresolvedNativeBuildRecordCount} could not be attached to a recovered IR object target.`,
-            fallback: "Preserve build/timing evidence in slide metadata and recover only effects whose target archive id maps to a known object."
+            fallback: "Preserve native build timing markers and target archive evidence, then recover only effects whose target archive id maps to a known object."
           }
         ]
       : []),
@@ -841,8 +848,8 @@ export async function parseNativeKeynoteToIr(keynotePath: string): Promise<DeckI
             severity: recoveredNativeBuildAnimationCount > 0 ? ("info" as const) : ("warning" as const),
             description:
               recoveredNativeBuildAnimationCount > 0
-                ? `Decoded native Keynote build/timing records and recovered ${recoveredNativeBuildRecordCount} build record(s) into ${recoveredNativeBuildAnimationCount} conservative opacity/media event(s).`
-                : `Decoded ${totalNativeBuildRecordCount} native Keynote build record(s), but no target object could be mapped safely.`,
+                ? `Decoded native Keynote build/timing records, preserved ${totalNativeBuildTimingMarkerCount} timing marker(s), and recovered ${recoveredNativeBuildRecordCount} build record(s) into ${recoveredNativeBuildAnimationCount} conservative opacity/media event(s).`
+                : `Decoded ${totalNativeBuildRecordCount} native Keynote build record(s) and preserved ${totalNativeBuildTimingMarkerCount} timing marker(s), but no target object could be mapped safely.`,
             confidence: recoveredNativeBuildAnimationCount > 0 ? 0.62 : 0.46
           }
         ]
@@ -992,8 +999,8 @@ export async function parseNativeKeynoteToIr(keynotePath: string): Promise<DeckI
           message:
             totalNativeBuildRecordCount > 0
               ? recoveredNativeBuildAnimationCount > 0
-                ? `Decoded ${totalNativeBuildRecordCount} native Keynote build record(s), recovered ${recoveredNativeBuildRecordCount} build target(s), and generated ${recoveredNativeBuildAnimationCount} conservative animation event(s).`
-                : `Decoded ${totalNativeBuildRecordCount} native Keynote build record(s), but none mapped to recovered IR objects safely.`
+                ? `Decoded ${totalNativeBuildRecordCount} native Keynote build record(s), preserved ${totalNativeBuildTimingMarkerCount} timing marker(s), recovered ${recoveredNativeBuildRecordCount} build target(s), and generated ${recoveredNativeBuildAnimationCount} conservative animation event(s).`
+                : `Decoded ${totalNativeBuildRecordCount} native Keynote build record(s) and preserved ${totalNativeBuildTimingMarkerCount} timing marker(s), but none mapped to recovered IR objects safely.`
               : "No native Keynote build records were decoded from typed IWA payloads."
         }
       ],
@@ -1037,6 +1044,8 @@ export async function parseNativeKeynoteToIr(keynotePath: string): Promise<DeckI
         totalTypedArchiveMessageCount,
         totalNativeBuildRecordCount,
         totalNativeBuildTimingRecordCount,
+        totalNativeBuildTimingMarkerCount,
+        nativeBuildTargetEvidenceKindCounts,
         totalNativeTypedVisualRecordCount,
         recoveredNativeBuildRecordCount,
         recoveredNativeBuildAnimationCount,
@@ -1705,7 +1714,9 @@ function buildNativeSlides(
                 nativeBuildTimingTriggerCount: buildAnimationRecovery.triggers.length,
                 nativeBuildAnimationRecoveredCount: buildAnimationRecovery.events.length,
                 nativeBuildAnimationUnresolvedCount: buildAnimationRecovery.unresolvedBuildCount,
-                nativeBuildTimingDependencyCount: buildAnimationRecovery.dependencyEdges.length
+                nativeBuildTimingDependencyCount: buildAnimationRecovery.dependencyEdges.length,
+                nativeBuildTimingMarkerCount: buildAnimationRecovery.timingMarkers.length,
+                nativeBuildTimingMarkers: buildAnimationRecovery.timingMarkers
               }
             }
           : {})
@@ -1733,10 +1744,12 @@ function buildNativeSlides(
         nativeBuildTimingTriggerCount: buildAnimationRecovery.triggers.length,
         nativeBuildAnimationRecoveredCount: buildAnimationRecovery.events.length,
         nativeBuildAnimationUnresolvedCount: buildAnimationRecovery.unresolvedBuildCount,
+        nativeBuildTimingMarkerCount: buildAnimationRecovery.timingMarkers.length,
         nativeBuildTimingDependencyCount: buildAnimationRecovery.dependencyEdges.length,
         nativeMorphKeyCount,
         ...nativeSampledMetadata("nativeBuildRecords", buildAnimationRecovery.buildRecords, 24),
         ...nativeSampledMetadata("nativeBuildTimingRecords", buildAnimationRecovery.timingRecords, 24),
+        ...nativeSampledMetadata("nativeBuildTimingMarkers", buildAnimationRecovery.timingMarkers, 24),
         ...(slideOrderEvidence
           ? {
               nativeSlideOrderSourcePath: slideOrderEvidence.sourcePath,
@@ -1789,6 +1802,28 @@ function nativeSampledMetadata<T>(key: string, values: T[], limit: number, total
     metadata[key] = sample as unknown as JSONRecord[];
   }
   return metadata;
+}
+
+function countNativeBuildTargetEvidenceKinds(slides: Slide[]): JSONRecord {
+  const counts: Record<string, number> = {};
+  for (const slide of slides) {
+    const markers = slide.timeline?.metadata?.nativeBuildTimingMarkers;
+    if (!Array.isArray(markers)) {
+      continue;
+    }
+    for (const marker of markers) {
+      if (!isJSONRecord(marker)) {
+        continue;
+      }
+      const kind = typeof marker.targetEvidenceKind === "string" ? marker.targetEvidenceKind : "none";
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+function isJSONRecord(value: unknown): value is JSONRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function chooseSlideIwaEntries(
@@ -3022,6 +3057,7 @@ interface NativeBuildAnimationRecovery {
   durationMs: number;
   buildRecords: NativeIwaBuildEvidence[];
   timingRecords: NativeIwaBuildTimingEvidence[];
+  timingMarkers: NativeBuildTimingMarker[];
   unresolvedBuildCount: number;
 }
 
@@ -3030,6 +3066,52 @@ interface NativeBuildTimingAnchor {
   eventIds: string[];
   startMs: number;
   durationMs: number;
+}
+
+interface NativeBuildTimingMarker {
+  id: string;
+  buildId?: string;
+  timingId?: string;
+  targetNativeId?: string;
+  targetEvidenceKind?: string;
+  targetArchiveMessageType?: number;
+  targetArchiveMessageIndex?: number;
+  targetArchivePayloadOffset?: number;
+  targetObjectReferences?: string[];
+  targetDataReferences?: string[];
+  targetTextArchiveIdentifiers?: string[];
+  targetGeometryCandidateCount?: number;
+  targetFieldPaths?: string[];
+  targetObjectIds: string[];
+  resolutionMethods: string[];
+  startMs: number;
+  durationMs: number;
+  endMs: number;
+  delayMs?: number;
+  effect?: string;
+  direction?: string;
+  delivery?: string;
+  startRelation?: string;
+  startsWithPrevious?: boolean;
+  afterPrevious?: boolean;
+  triggerGroupRaw?: number;
+  resolved: boolean;
+  confidence: number;
+  source: "keynote-iwa-build-timing";
+}
+
+interface NativeBuildTargetEvidence {
+  kind: "textDrawable" | "typedVisual" | "textContent" | "build" | "buildTiming" | "archiveMessage";
+  archiveIdentifier?: string;
+  archiveMessageType?: number;
+  archiveMessageIndex: number;
+  payloadOffset: number;
+  objectReferences: string[];
+  dataReferences: string[];
+  textArchiveIdentifiers: string[];
+  geometryCandidateCount: number;
+  fieldPaths: string[];
+  confidence: number;
 }
 
 function recoverNativeBuildAnimations(
@@ -3042,10 +3124,20 @@ function recoverNativeBuildAnimations(
     .map((message) => message.buildTiming)
     .filter((timing): timing is NativeIwaBuildTimingEvidence => Boolean(timing));
   if (buildRecords.length === 0) {
-    return { events: [], triggers: [], dependencyEdges: [], durationMs: 2500, buildRecords, timingRecords, unresolvedBuildCount: 0 };
+    return {
+      events: [],
+      triggers: [],
+      dependencyEdges: [],
+      durationMs: 2500,
+      buildRecords,
+      timingRecords,
+      timingMarkers: [],
+      unresolvedBuildCount: 0
+    };
   }
 
   const objectLookup = createNativeBuildObjectLookup(objects);
+  const targetEvidenceLookup = createNativeBuildTargetEvidenceLookup(messages);
   const timingByBuildId = new Map<string, NativeIwaBuildTimingEvidence>();
   for (const timing of timingRecords) {
     if (timing.buildId && !timingByBuildId.has(timing.buildId)) {
@@ -3063,6 +3155,7 @@ function recoverNativeBuildAnimations(
   const events: AnimationEvent[] = [];
   const triggers: TimelineTrigger[] = [];
   const dependencyEdges: TimingDependencyEdge[] = [];
+  const timingMarkers: NativeBuildTimingMarker[] = [];
   let cursorMs = 0;
   let cursorAnchor: NativeBuildTimingAnchor | undefined;
   let groupStartMs = 0;
@@ -3111,16 +3204,30 @@ function recoverNativeBuildAnimations(
     }
 
     const generatedEventCount = generatedEvents.length;
+    const endMs = startMs + durationMs;
+    const marker = nativeBuildTimingMarkerFromEvidence(
+      slideId,
+      index,
+      build,
+      timing,
+      resolutions,
+      targetEvidenceLookup,
+      startMs,
+      durationMs,
+      delayMs
+    );
     if (generatedEventCount > 0 || timing || build.durationMs !== undefined) {
       if (!startsWithPrevious) {
         groupStartMs = startMs;
         groupAnchor = generatedAnchor;
       }
-      const endMs = startMs + durationMs;
       if (!cursorAnchor || endMs > cursorMs) {
         cursorMs = endMs;
         cursorAnchor = generatedAnchor;
       }
+    }
+    if (marker) {
+      timingMarkers.push(marker);
     }
     if (generatedEventCount === 0) {
       unresolvedBuildCount += 1;
@@ -3128,15 +3235,156 @@ function recoverNativeBuildAnimations(
   }
   applyNativeBuildInitialStates(objects, events);
 
+  const markerDurationMs = timingMarkers.reduce((max, marker) => Math.max(max, marker.endMs), 0);
+  const eventDurationMs = events.reduce((max, event) => Math.max(max, eventEndMs(event)), 0);
+  const recoveredDurationMs = Math.max(eventDurationMs, markerDurationMs);
   return {
     events,
     triggers,
     dependencyEdges,
-    durationMs: Math.max(2500, events.reduce((max, event) => Math.max(max, eventEndMs(event)), 0) + 500),
+    durationMs: Math.max(2500, recoveredDurationMs > 0 ? recoveredDurationMs + 500 : 0),
     buildRecords,
     timingRecords,
+    timingMarkers,
     unresolvedBuildCount
   };
+}
+
+function nativeBuildTimingMarkerFromEvidence(
+  slideId: string,
+  index: number,
+  build: NativeIwaBuildEvidence,
+  timing: NativeIwaBuildTimingEvidence | undefined,
+  resolutions: Array<{ object: IRObject; method: string; nativeTargetId?: string }>,
+  targetEvidenceLookup: Map<string, NativeBuildTargetEvidence>,
+  startMs: number,
+  durationMs: number,
+  delayMs: number
+): NativeBuildTimingMarker | undefined {
+  const roundedStartMs = Math.max(0, Math.round(startMs));
+  const roundedDurationMs = Math.max(0, Math.round(durationMs));
+  const roundedDelayMs = Math.max(0, Math.round(delayMs));
+  const targetObjectIds = uniqueStrings(resolutions.map((resolution) => resolution.object.id));
+  const targetNativeId = build.targetNativeId ?? resolutions.find((resolution) => resolution.nativeTargetId)?.nativeTargetId;
+  const targetEvidence = targetNativeId ? targetEvidenceLookup.get(nativeBuildLookupKey(targetNativeId) ?? "") : undefined;
+  return {
+    id: nativeBuildTimingMarkerId(slideId, build, timing, index),
+    ...(build.buildId ? { buildId: build.buildId } : {}),
+    ...(timing?.timingId ? { timingId: timing.timingId } : {}),
+    ...(targetNativeId ? { targetNativeId } : {}),
+    ...(targetEvidence ? nativeBuildTimingMarkerTargetEvidenceMetadata(targetEvidence) : {}),
+    targetObjectIds,
+    resolutionMethods: uniqueStrings(resolutions.map((resolution) => resolution.method)),
+    startMs: roundedStartMs,
+    durationMs: roundedDurationMs,
+    endMs: roundedStartMs + roundedDurationMs,
+    ...(roundedDelayMs > 0 ? { delayMs: roundedDelayMs } : {}),
+    ...(build.effect ? { effect: build.effect } : {}),
+    ...(build.direction ? { direction: build.direction } : {}),
+    ...(build.delivery ? { delivery: build.delivery } : {}),
+    ...(timing?.startRelation ? { startRelation: timing.startRelation } : {}),
+    ...(timing?.startsWithPrevious !== undefined ? { startsWithPrevious: timing.startsWithPrevious } : {}),
+    ...(timing?.afterPrevious !== undefined ? { afterPrevious: timing.afterPrevious } : {}),
+    ...(timing?.triggerGroupRaw !== undefined ? { triggerGroupRaw: timing.triggerGroupRaw } : {}),
+    resolved: targetObjectIds.length > 0,
+    confidence: Math.min(0.99, Math.max(build.confidence, timing?.confidence ?? 0)),
+    source: "keynote-iwa-build-timing"
+  };
+}
+
+function nativeBuildTimingMarkerTargetEvidenceMetadata(evidence: NativeBuildTargetEvidence): Partial<NativeBuildTimingMarker> {
+  return {
+    targetEvidenceKind: evidence.kind,
+    ...(evidence.archiveMessageType !== undefined ? { targetArchiveMessageType: evidence.archiveMessageType } : {}),
+    targetArchiveMessageIndex: evidence.archiveMessageIndex,
+    targetArchivePayloadOffset: evidence.payloadOffset,
+    ...(evidence.objectReferences.length > 0 ? { targetObjectReferences: evidence.objectReferences } : {}),
+    ...(evidence.dataReferences.length > 0 ? { targetDataReferences: evidence.dataReferences } : {}),
+    ...(evidence.textArchiveIdentifiers.length > 0 ? { targetTextArchiveIdentifiers: evidence.textArchiveIdentifiers } : {}),
+    ...(evidence.geometryCandidateCount > 0 ? { targetGeometryCandidateCount: evidence.geometryCandidateCount } : {}),
+    ...(evidence.fieldPaths.length > 0 ? { targetFieldPaths: evidence.fieldPaths } : {})
+  };
+}
+
+function nativeBuildTimingMarkerId(
+  slideId: string,
+  build: NativeIwaBuildEvidence,
+  timing: NativeIwaBuildTimingEvidence | undefined,
+  index: number
+): string {
+  return `native-marker-${nativeBuildSlug(slideId)}-${nativeBuildSlug(timing?.timingId ?? build.buildId ?? String(index + 1))}`;
+}
+
+function createNativeBuildTargetEvidenceLookup(messages: NativeIwaArchiveMessageEvidence[]): Map<string, NativeBuildTargetEvidence> {
+  const lookup = new Map<string, NativeBuildTargetEvidence>();
+  for (const message of messages) {
+    if (!message.archiveIdentifier) {
+      continue;
+    }
+    const key = nativeBuildLookupKey(message.archiveIdentifier);
+    if (!key) {
+      continue;
+    }
+    const evidence = nativeBuildTargetEvidenceFromMessage(message);
+    const current = lookup.get(key);
+    if (!current || evidence.confidence > current.confidence) {
+      lookup.set(key, evidence);
+    }
+  }
+  return lookup;
+}
+
+function nativeBuildTargetEvidenceFromMessage(message: NativeIwaArchiveMessageEvidence): NativeBuildTargetEvidence {
+  const kind = nativeBuildTargetEvidenceKind(message);
+  return {
+    kind,
+    ...(message.archiveIdentifier ? { archiveIdentifier: message.archiveIdentifier } : {}),
+    ...(message.type !== undefined ? { archiveMessageType: message.type } : {}),
+    archiveMessageIndex: message.messageIndex,
+    payloadOffset: message.payloadOffset,
+    objectReferences: message.objectReferences,
+    dataReferences: message.dataReferences,
+    textArchiveIdentifiers: message.textDrawable?.textArchiveIds ?? [],
+    geometryCandidateCount: message.geometryCandidates.length,
+    fieldPaths: uniqueStrings([
+      ...message.fieldSummaries.map((summary) => summary.fieldPath),
+      ...(message.textDrawable?.sourceFieldPaths ?? []),
+      ...(message.build?.sourceFieldPaths ?? []),
+      ...(message.buildTiming?.sourceFieldPaths ?? [])
+    ]).slice(0, 24),
+    confidence: nativeBuildTargetEvidenceConfidence(message, kind)
+  };
+}
+
+function nativeBuildTargetEvidenceKind(message: NativeIwaArchiveMessageEvidence): NativeBuildTargetEvidence["kind"] {
+  if (message.textDrawable) return "textDrawable";
+  if (isTypedVisualGeometryMessage(message.type)) return "typedVisual";
+  if (message.textContent) return "textContent";
+  if (message.build) return "build";
+  if (message.buildTiming) return "buildTiming";
+  return "archiveMessage";
+}
+
+function nativeBuildTargetEvidenceConfidence(
+  message: NativeIwaArchiveMessageEvidence,
+  kind: NativeBuildTargetEvidence["kind"]
+): number {
+  const base =
+    kind === "textDrawable"
+      ? 0.86
+      : kind === "typedVisual"
+        ? 0.82
+        : kind === "textContent"
+          ? 0.62
+          : kind === "archiveMessage"
+            ? 0.44
+            : 0.36;
+  return roundConfidence(
+    base +
+      (message.geometryCandidates.length > 0 ? 0.04 : 0) +
+      (message.dataReferences.length > 0 ? 0.03 : 0) +
+      (message.objectReferences.length > 0 ? 0.02 : 0)
+  );
 }
 
 function applyNativeBuildInitialStates(objects: IRObject[], events: AnimationEvent[]): void {
@@ -3290,6 +3538,10 @@ function createNativeBuildObjectLookup(objects: IRObject[]): Map<string, Array<{
     }
     addNativeBuildObjectLookupValue(lookup, object.metadata?.nativeArchiveIdentifier, object, "archive-identifier");
     addNativeBuildObjectLookupValues(lookup, object.metadata?.nativeArchiveObjectReferences, object, "archive-object-reference");
+    addNativeBuildObjectLookupValue(lookup, object.metadata?.nativeTextArchiveIdentifier, object, "text-archive-identifier");
+    addNativeBuildObjectLookupValues(lookup, object.metadata?.nativeTextArchiveIdentifiers, object, "text-archive-identifier");
+    addNativeBuildObjectLookupValues(lookup, object.metadata?.nativeArchiveDataReferences, object, "archive-data-reference");
+    addNativeBuildObjectLookupValue(lookup, object.metadata?.nativeAssetDataId, object, "asset-data-id");
   }
   return lookup;
 }
@@ -3438,7 +3690,7 @@ function resolveNativeBuildTargets(
   for (const targetId of targetIds) {
     const key = nativeBuildLookupKey(targetId);
     const matches = key ? lookup.get(key) ?? [] : [];
-    const unique = uniqueObjectMatches(matches);
+    const unique = nativeBuildUsableObjectMatches(matches);
     if (unique.length > 0) {
       return unique.map((match) => ({
         object: match.object,
@@ -3448,6 +3700,19 @@ function resolveNativeBuildTargets(
     }
   }
   return [];
+}
+
+function nativeBuildUsableObjectMatches(matches: Array<{ object: IRObject; method: string }>): Array<{ object: IRObject; method: string }> {
+  const unique = uniqueObjectMatches(matches);
+  if (unique.length <= 1) {
+    return unique;
+  }
+  const hardMatches = uniqueObjectMatches(matches.filter((match) => !isSoftNativeBuildLookupMethod(match.method)));
+  return hardMatches.length > 0 ? hardMatches : [];
+}
+
+function isSoftNativeBuildLookupMethod(method: string): boolean {
+  return method === "text-archive-identifier" || method === "archive-data-reference" || method === "asset-data-id";
 }
 
 function uniqueObjectMatches(matches: Array<{ object: IRObject; method: string }>): Array<{ object: IRObject; method: string }> {

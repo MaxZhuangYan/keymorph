@@ -696,9 +696,40 @@ function timelineBoundaryTimes(slide: Slide | undefined, contentStartMs: number,
     boundaries.add(endMs);
   }
 
+  for (const marker of nativeBuildTimingMarkers(slide)) {
+    const markerStartMs = finiteNumber(marker.startMs);
+    if (markerStartMs === undefined) continue;
+    const startMs = clampSegmentBoundary(contentStartMs + markerStartMs, contentStartMs, contentEndMs);
+    const markerEndMs = finiteNumber(marker.endMs) ?? markerStartMs + Math.max(0, finiteNumber(marker.durationMs) ?? 0);
+    const endMs = clampSegmentBoundary(contentStartMs + markerEndMs, contentStartMs, contentEndMs);
+    boundaries.add(startMs);
+    boundaries.add(endMs);
+  }
+
   return Array.from(boundaries)
     .filter((timeMs) => timeMs >= contentStartMs && timeMs <= contentStartMs + slideDurationMs)
     .sort((a, b) => a - b);
+}
+
+type NativeBuildTimingMarker = {
+  startMs?: unknown;
+  durationMs?: unknown;
+  endMs?: unknown;
+};
+
+function nativeBuildTimingMarkers(slide: Slide | undefined): NativeBuildTimingMarker[] {
+  const markers = slide?.timeline?.metadata?.nativeBuildTimingMarkers;
+  if (!Array.isArray(markers)) return [];
+  return markers.filter(isRecord);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return value;
 }
 
 function mergeShortSegments(segments: VideoSegmentPlanEntry[], minDurationMs: number): VideoSegmentPlanEntry[] {

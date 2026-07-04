@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { IR_VERSION, type DeckIR } from "../../src/ir/index.ts";
 import { createDemoDeck } from "../../src/demo/createDemoDeck.ts";
 import { decodePng, encodePng, type RgbaImage } from "../../src/report/fidelity.ts";
 import {
@@ -85,6 +86,21 @@ describe("video export planning", () => {
     assert.deepEqual(
       segments.map((segment) => segment.durationMs),
       [350, 700, 550, 900, 100, 200, 620, 980]
+    );
+  });
+
+  test("creates slide video segments from native build timing markers without timeline events", () => {
+    const segments = createSegmentPlan(createTargetlessMarkerDeck());
+
+    assert.deepEqual(
+      segments.map((segment) => [segment.id, segment.slideIndex, segment.clickIndex, segment.startMs, segment.endMs, segment.outputName]),
+      [
+        ["slide-1-segment-1", 0, 0, 0, 120, "slide-1-segment-1.mp4"],
+        ["slide-1-segment-2", 0, 1, 120, 420, "slide-1-segment-2.mp4"],
+        ["slide-1-segment-3", 0, 2, 420, 800, "slide-1-segment-3.mp4"],
+        ["slide-1-segment-4", 0, 3, 800, 1000, "slide-1-segment-4.mp4"],
+        ["slide-1-segment-5", 0, 4, 1000, 1600, "slide-1-segment-5.mp4"]
+      ]
     );
   });
 
@@ -375,6 +391,33 @@ describe("video export planning", () => {
     });
   });
 });
+
+function createTargetlessMarkerDeck(): DeckIR {
+  return {
+    irVersion: IR_VERSION,
+    deck: {
+      id: "targetless-marker-deck",
+      size: { width: 1280, height: 720, unit: "px" },
+      slides: [
+        {
+          id: "slide-targetless-markers",
+          index: 0,
+          objects: [],
+          timeline: {
+            durationMs: 1600,
+            events: [],
+            metadata: {
+              nativeBuildTimingMarkers: [
+                { startMs: 120, durationMs: 300, resolved: false, effect: "apple:dissolve" },
+                { startMs: 800, endMs: 1000, resolved: false, targetNativeId: "missing-native-target", effect: "apple:movie-start" }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  };
+}
 
 function image(width: number, height: number, data: number[]): RgbaImage {
   return { width, height, data: new Uint8Array(data) };
