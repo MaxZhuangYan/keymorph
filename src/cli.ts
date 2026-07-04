@@ -73,6 +73,7 @@ export interface ProductBundleOptions {
   stageAnchorFps?: number;
   stageAnchorPassThreshold?: number;
   buildStageImageScale?: number;
+  buildStageImages?: boolean;
   video?: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath">;
 }
 
@@ -464,6 +465,7 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
   const shouldExportBuildStages =
     sourceKind === "keynote" &&
     runtime.mode === "keynote-movie" &&
+    options.buildStageImages !== false &&
     (!options.keynoteMovieExport || options.keynoteBuildStageImageExport);
   const stageImagePaths =
     shouldExportBuildStages
@@ -1105,6 +1107,7 @@ async function main(): Promise<void> {
       const flags = parseFlags(args);
       const bundle = await createProductBundle(input, output, {
         allowKeynoteAutomation: Boolean(flags["allow-keynote"]),
+        buildStageImages: flags["no-build-stages"] !== true,
         video: {
           fps: parsePositiveNumber(flags.fps),
           scale: parsePositiveNumber(flags.scale),
