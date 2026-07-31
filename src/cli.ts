@@ -174,6 +174,7 @@ export interface ProductBundlePaths {
   segmentPostersDir: string;
   nativeAssetsDir: string;
   rebuiltPptx: string;
+  highFidelityClickPptx: string;
   segmentedPptx: string;
   staticStepsPptx: string;
   hybridPptx: string;
@@ -214,6 +215,7 @@ export interface ProductBundleManifest {
     keynoteMovie: string | null;
     keynoteBuildStages: string | null;
     segmentPlan: string | null;
+    highFidelityClickPptx: string | null;
     segmentedPptx: string | null;
     staticStepsPptx: string | null;
     hybridPptx: string | null;
@@ -251,7 +253,13 @@ export interface ProductBundleManifest {
   productQa: ProductBundleQaReport;
 }
 
-export type ProductQaCandidateKind = "anchored-hybrid-pptx" | "hybrid-pptx" | "segmented-pptx" | "static-steps-pptx" | "rebuilt-pptx";
+export type ProductQaCandidateKind =
+  | "high-fidelity-click-pptx"
+  | "anchored-hybrid-pptx"
+  | "hybrid-pptx"
+  | "segmented-pptx"
+  | "static-steps-pptx"
+  | "rebuilt-pptx";
 
 export interface ProductQaCandidate {
   kind: ProductQaCandidateKind;
@@ -283,6 +291,7 @@ export interface ProductBundleQaReport {
     hasKeynoteMovie: boolean;
     hasKeynoteBuildStages: boolean;
     hasStageAnchorReport: boolean;
+    hasHighFidelityClickPptx: boolean;
     hasHybridPptx: boolean;
     hasAnchoredHybridPptx: boolean;
     hasSegmentedPptx: boolean;
@@ -500,6 +509,7 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
     splitOptions: { ffmpegPath: videoOptions.ffmpegPath }
   });
   manifest.artifacts.segmentPlan = segmented.segmentPlanPath;
+  manifest.artifacts.highFidelityClickPptx = segmented.highFidelityClickPptxPath;
   manifest.artifacts.segmentedPptx = segmented.pptxPath;
   manifest.artifacts.staticStepsPptx = segmented.staticPptxPath;
   manifest.artifacts.hybridPptx = segmented.hybridPptxPath;
@@ -509,7 +519,9 @@ export async function createProductBundle(inputPath: string, outputDir: string, 
     manifest.report.recommendedFixes = Array.from(
       new Set([
         ...manifest.report.recommendedFixes,
-        "Use segmented.pptx for the smoothest high-fidelity animated playback; use static-steps.pptx only when presenter-controlled still states are preferred."
+        segmented.highFidelityClickPptxPath
+          ? "Use high-fidelity-click.pptx for Keynote-rendered click-through playback with static hold states around every matched animation."
+          : "Use segmented.pptx for the smoothest high-fidelity animated playback; use static-steps.pptx only when presenter-controlled still states are preferred."
       ])
     );
   } else if (segmented.message) {
@@ -934,6 +946,7 @@ export function createProductApiResponse(bundle: ProductBundleResult, basePath: 
       html: `${base}/runtime.html`,
       ir: `${base}/deck.ir.json`,
       pptx: `${base}/rebuilt.pptx`,
+      highFidelityClickPptx: bundle.manifest.artifacts.highFidelityClickPptx ? `${base}/${bundle.manifest.artifacts.highFidelityClickPptx}` : null,
       segmentedPptx: bundle.manifest.artifacts.segmentedPptx ? `${base}/${bundle.manifest.artifacts.segmentedPptx}` : null,
       staticStepsPptx: bundle.manifest.artifacts.staticStepsPptx ? `${base}/${bundle.manifest.artifacts.staticStepsPptx}` : null,
       hybridPptx: bundle.manifest.artifacts.hybridPptx ? `${base}/${bundle.manifest.artifacts.hybridPptx}` : null,
@@ -1549,9 +1562,26 @@ async function createSegmentedMoviePptx(input: {
     passThreshold?: number;
   };
   splitOptions: SplitVideoSegmentsOptions;
-}): Promise<{ segmentPlanPath: string | null; pptxPath: string | null; staticPptxPath: string | null; hybridPptxPath: string | null; anchoredHybridPptxPath: string | null; stageAnchorReportPath: string | null; message?: string }> {
+}): Promise<{
+  segmentPlanPath: string | null;
+  highFidelityClickPptxPath: string | null;
+  pptxPath: string | null;
+  staticPptxPath: string | null;
+  hybridPptxPath: string | null;
+  anchoredHybridPptxPath: string | null;
+  stageAnchorReportPath: string | null;
+  message?: string;
+}> {
   if (input.runtime.mode !== "keynote-movie" || !input.runtime.moviePath) {
-    return { segmentPlanPath: null, pptxPath: null, staticPptxPath: null, hybridPptxPath: null, anchoredHybridPptxPath: null, stageAnchorReportPath: null };
+    return {
+      segmentPlanPath: null,
+      highFidelityClickPptxPath: null,
+      pptxPath: null,
+      staticPptxPath: null,
+      hybridPptxPath: null,
+      anchoredHybridPptxPath: null,
+      stageAnchorReportPath: null
+    };
   }
 
   const rawSegments = createSegmentPlan(input.deck);
@@ -1571,7 +1601,16 @@ async function createSegmentedMoviePptx(input: {
   });
 
   if (segments.length === 0) {
-    return { segmentPlanPath: "segment-plan.json", pptxPath: null, staticPptxPath: null, hybridPptxPath: null, anchoredHybridPptxPath: null, stageAnchorReportPath: null, message: "No playable timeline segments were found for segmented PPTX export." };
+    return {
+      segmentPlanPath: "segment-plan.json",
+      highFidelityClickPptxPath: null,
+      pptxPath: null,
+      staticPptxPath: null,
+      hybridPptxPath: null,
+      anchoredHybridPptxPath: null,
+      stageAnchorReportPath: null,
+      message: "No playable timeline segments were found for segmented PPTX export."
+    };
   }
 
   try {
@@ -1640,6 +1679,7 @@ async function createSegmentedMoviePptx(input: {
     });
     return {
       segmentPlanPath: "segment-plan.json",
+      highFidelityClickPptxPath: anchored.highFidelityClickPptxPath,
       pptxPath: "segmented.pptx",
       staticPptxPath,
       hybridPptxPath,
@@ -1649,6 +1689,7 @@ async function createSegmentedMoviePptx(input: {
   } catch (error) {
     return {
       segmentPlanPath: "segment-plan.json",
+      highFidelityClickPptxPath: null,
       pptxPath: null,
       staticPptxPath: null,
       hybridPptxPath: null,
@@ -1669,6 +1710,7 @@ async function createProductBundleQaReport(input: {
   const denseStaticFrameCount = await countFilesMatching(input.paths.segmentPostersDir, (name) => name.includes("-static-") && name.endsWith(".png"));
   const stageAnchorReport = await readOptionalJson<StageAnchorReport>(input.paths.stageAnchorReport);
   const candidateInputs: Array<{ kind: ProductQaCandidateKind; artifact: string | null; path: string }> = [
+    { kind: "high-fidelity-click-pptx", artifact: input.manifest.artifacts.highFidelityClickPptx, path: input.paths.highFidelityClickPptx },
     { kind: "anchored-hybrid-pptx", artifact: input.manifest.artifacts.anchoredHybridPptx, path: input.paths.anchoredHybridPptx },
     { kind: "hybrid-pptx", artifact: input.manifest.artifacts.hybridPptx, path: input.paths.hybridPptx },
     { kind: "segmented-pptx", artifact: input.manifest.artifacts.segmentedPptx, path: input.paths.segmentedPptx },
@@ -1728,6 +1770,7 @@ async function createProductBundleQaReport(input: {
       hasKeynoteMovie: Boolean(input.manifest.artifacts.keynoteMovie),
       hasKeynoteBuildStages: Boolean(input.manifest.artifacts.keynoteBuildStages),
       hasStageAnchorReport: Boolean(input.manifest.artifacts.stageAnchorReport),
+      hasHighFidelityClickPptx: Boolean(input.manifest.artifacts.highFidelityClickPptx),
       hasHybridPptx: Boolean(input.manifest.artifacts.hybridPptx),
       hasAnchoredHybridPptx: Boolean(input.manifest.artifacts.anchoredHybridPptx),
       hasSegmentedPptx: Boolean(input.manifest.artifacts.segmentedPptx)
@@ -1765,7 +1808,10 @@ async function inspectProductQaCandidate(
     }
   }
 
-  if (input.kind === "anchored-hybrid-pptx") {
+  if (input.kind === "high-fidelity-click-pptx") {
+    strengths.push("Highest-fidelity click-through candidate: preserves rendered visual states as the primary presenter-controlled PPTX.");
+    if ((imageCount ?? 0) === 0) issues.push("High-fidelity click PPTX has no rendered click-state images.");
+  } else if (input.kind === "anchored-hybrid-pptx") {
     strengths.push("Best aligned candidate when available: uses Keynote stage-image anchors to cut the rendered movie between exact visual states.");
     if ((mediaCount ?? 0) === 0) issues.push("Anchored hybrid PPTX has no embedded video segments.");
     if ((imageCount ?? 0) === 0) issues.push("Anchored hybrid PPTX has no still stage frames.");
@@ -1810,9 +1856,20 @@ function scoreProductQaCandidate(
 ): number {
   if (!exists || slideCount === null) return 0;
   const base =
-    kind === "anchored-hybrid-pptx" ? 96 : kind === "hybrid-pptx" ? 90 : kind === "segmented-pptx" ? 80 : kind === "static-steps-pptx" ? 70 : 40;
+    kind === "high-fidelity-click-pptx"
+      ? 100
+      : kind === "anchored-hybrid-pptx"
+        ? 96
+        : kind === "hybrid-pptx"
+          ? 90
+          : kind === "segmented-pptx"
+            ? 80
+            : kind === "static-steps-pptx"
+              ? 70
+              : 40;
   const mediaBonus = Math.min(10, mediaCount ?? 0);
-  const boundaryBonus = kind === "hybrid-pptx" || kind === "anchored-hybrid-pptx" ? Math.min(10, imageCount ?? 0) : 0;
+  const boundaryBonus =
+    kind === "high-fidelity-click-pptx" || kind === "hybrid-pptx" || kind === "anchored-hybrid-pptx" ? Math.min(10, imageCount ?? 0) : 0;
   const issuePenalty = issues.length * 12;
   return Math.max(0, Math.min(100, base + mediaBonus + boundaryBonus - issuePenalty));
 }
@@ -1824,6 +1881,7 @@ function selectRecommendedProductCandidate(candidates: ProductQaCandidate[]): Pr
 }
 
 function productQaKindPriority(kind: ProductQaCandidateKind): number {
+  if (kind === "high-fidelity-click-pptx") return 6;
   if (kind === "anchored-hybrid-pptx") return 5;
   if (kind === "hybrid-pptx") return 4;
   if (kind === "segmented-pptx") return 3;
@@ -2008,8 +2066,8 @@ async function createAnchoredHybridPptx(input: {
   stageAnchorOptions: Pick<VideoExportOptions, "fps" | "scale" | "ffmpegPath"> & {
     passThreshold?: number;
   };
-}): Promise<{ reportPath: string | null; pptxPath: string | null }> {
-  if (input.stageImagePaths.length < 2) return { reportPath: null, pptxPath: null };
+}): Promise<{ reportPath: string | null; pptxPath: string | null; highFidelityClickPptxPath: string | null }> {
+  if (input.stageImagePaths.length < 2) return { reportPath: null, pptxPath: null, highFidelityClickPptxPath: null };
 
   try {
     const frames = await (input.exportFrames ?? exportStageAnchorFramesFromMovie)(
@@ -2033,12 +2091,12 @@ async function createAnchoredHybridPptx(input: {
         code: "keynote-stage-anchor-low-confidence",
         message: report.message
       });
-      return { reportPath: "stage-anchor-report.json", pptxPath: null };
+      return { reportPath: "stage-anchor-report.json", pptxPath: null, highFidelityClickPptxPath: null };
     }
 
     const intervals = createAnchorIntervals(report);
     if (intervals.length === 0) {
-      return { reportPath: "stage-anchor-report.json", pptxPath: null };
+      return { reportPath: "stage-anchor-report.json", pptxPath: null, highFidelityClickPptxPath: null };
     }
 
     const anchorSegments = intervals.map((interval, index) => {
@@ -2072,26 +2130,53 @@ async function createAnchoredHybridPptx(input: {
     }
 
     const deck = createHybridStepDeck(input.deck, split.commands, posters, framesBySegment);
-    if (!deck) return { reportPath: "stage-anchor-report.json", pptxPath: null };
+    if (!deck) return { reportPath: "stage-anchor-report.json", pptxPath: null, highFidelityClickPptxPath: null };
     deck.metadata = {
       ...(deck.metadata ?? {}),
-      title: `${input.deck.metadata?.title ?? input.deck.deck.title ?? "Keynote"} anchored hybrid playback`,
-      sourceApplication: "KeyMorph stage-anchor hybrid PPTX"
+      title: `${input.deck.metadata?.title ?? input.deck.deck.title ?? "Keynote"} high-fidelity click playback`,
+      sourceApplication: "KeyMorph high-fidelity click PPTX"
     };
     deck.conversion?.messages.unshift({
       severity: "info",
-      code: "stage-anchor-hybrid-pptx",
-      message: "Generated from confident Keynote build-stage image anchors matched against the rendered Keynote movie."
+      code: "high-fidelity-click-pptx",
+      message:
+        "Generated from Keynote-rendered all-stage still images matched against the Keynote-rendered movie, with click-held stable states around each smooth animation interval."
     });
-    await exportIrToPptx(deck, input.paths.anchoredHybridPptx);
-    return { reportPath: "stage-anchor-report.json", pptxPath: "anchored-hybrid.pptx" };
+    await exportIrToPptx(deck, input.paths.highFidelityClickPptx);
+
+    const anchoredDeck: DeckIR = {
+      ...deck,
+      metadata: {
+        ...(deck.metadata ?? {}),
+        title: `${input.deck.metadata?.title ?? input.deck.deck.title ?? "Keynote"} anchored hybrid playback`,
+        sourceApplication: "KeyMorph stage-anchor hybrid PPTX"
+      },
+      deck: {
+        ...deck.deck,
+        id: `${input.deck.deck.id}-anchored-hybrid`,
+        title: `${input.deck.deck.title ?? "Keynote"} anchored hybrid playback`
+      },
+      conversion: {
+        ...(deck.conversion ?? { status: "partial", messages: [] }),
+        messages: [
+          {
+            severity: "info",
+            code: "stage-anchor-hybrid-pptx",
+            message: "Generated from confident Keynote build-stage image anchors matched against the rendered Keynote movie."
+          },
+          ...(deck.conversion?.messages ?? [])
+        ]
+      }
+    };
+    await exportIrToPptx(anchoredDeck, input.paths.anchoredHybridPptx);
+    return { reportPath: "stage-anchor-report.json", pptxPath: "anchored-hybrid.pptx", highFidelityClickPptxPath: "high-fidelity-click.pptx" };
   } catch (error) {
     input.deck.conversion?.messages.push({
       severity: "warning",
       code: "keynote-stage-anchor-unavailable",
       message: `Could not create stage-anchor hybrid PPTX. ${errorMessage(error)}`
     });
-    return { reportPath: null, pptxPath: null };
+    return { reportPath: null, pptxPath: null, highFidelityClickPptxPath: null };
   }
 }
 
@@ -2984,6 +3069,7 @@ function createBundlePaths(jobDir: string, sourceName: string): ProductBundlePat
     segmentPostersDir: path.join(jobDir, "posters"),
     nativeAssetsDir: path.join(jobDir, "assets", "native"),
     rebuiltPptx: path.join(jobDir, "rebuilt.pptx"),
+    highFidelityClickPptx: path.join(jobDir, "high-fidelity-click.pptx"),
     segmentedPptx: path.join(jobDir, "segmented.pptx"),
     staticStepsPptx: path.join(jobDir, "static-steps.pptx"),
     hybridPptx: path.join(jobDir, "hybrid.pptx"),
@@ -3040,6 +3126,7 @@ function createBundleManifest(input: {
       keynoteMovie: null,
       keynoteBuildStages: null,
       segmentPlan: null,
+      highFidelityClickPptx: null,
       segmentedPptx: null,
       staticStepsPptx: null,
       hybridPptx: null,
@@ -3342,6 +3429,9 @@ function printBundleSummary(bundle: ProductBundleResult): void {
   console.log(`  rebuilt PPTX: ${bundle.paths.rebuiltPptx}`);
   if (bundle.manifest.artifacts.recommendedPptx) {
     console.log(`  recommended PPTX: ${path.join(bundle.paths.jobDir, bundle.manifest.artifacts.recommendedPptx)}`);
+  }
+  if (bundle.manifest.artifacts.highFidelityClickPptx) {
+    console.log(`  high-fidelity click PPTX: ${bundle.paths.highFidelityClickPptx}`);
   }
   if (bundle.manifest.artifacts.segmentedPptx) {
     console.log(`  segmented PPTX: ${bundle.paths.segmentedPptx}`);

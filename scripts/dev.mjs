@@ -338,6 +338,7 @@ function renderAppHtml() {
     .action-group { border: 1px solid #d8dee8; border-radius: 8px; background: #fff; padding: 10px; display: grid; gap: 8px; }
     .action-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 650; font-size: 13px; }
     .link-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .downloads .link-row a.download:first-child { background: #0f766e; border-color: #0f766e; color: #fff; font-weight: 650; }
     .fixes { margin: 0; padding-left: 18px; color: #475569; }
     .topbar { height: 56px; background: #ffffff; border-bottom: 1px solid #d8dee8; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; }
     iframe { width: 100%; height: 100%; border: 0; background: #202124; }
@@ -414,7 +415,8 @@ function renderAppHtml() {
         runtimeKeynoteMovie: 'Keynote rendered movie',
         downloadHtml: 'Download HTML Runtime',
         downloadPptx: 'Download PPTX',
-        downloadRecommendedPptx: 'Download recommended PPTX',
+        downloadRecommendedPptx: 'Download primary recommended PPTX',
+        downloadHighFidelityClickPptx: 'Download high-fidelity click PPTX',
         downloadAnchoredHybridPptx: 'Download anchored animation + hold PPTX',
         downloadSegmentedPptx: 'Download smooth animated PPTX',
         downloadHybridPptx: 'Download hybrid video + hold PPTX',
@@ -499,7 +501,8 @@ function renderAppHtml() {
         runtimeKeynoteMovie: 'Keynote 渲染影片',
         downloadHtml: '下载 HTML 运行时',
         downloadPptx: '下载 PPTX',
-        downloadRecommendedPptx: '下载推荐 PPTX',
+        downloadRecommendedPptx: '下载推荐 PPTX（主推荐）',
+        downloadHighFidelityClickPptx: '下载高清点击 PPTX',
         downloadAnchoredHybridPptx: '下载锚点动画+定格 PPTX',
         downloadSegmentedPptx: '下载高清丝滑动画 PPTX',
         downloadHybridPptx: '下载动画+定格混合 PPTX',
@@ -584,7 +587,8 @@ function renderAppHtml() {
         runtimeKeynoteMovie: 'Keynote 渲染影片',
         downloadHtml: '下載 HTML 執行時',
         downloadPptx: '下載 PPTX',
-        downloadRecommendedPptx: '下載推薦 PPTX',
+        downloadRecommendedPptx: '下載推薦 PPTX（主推薦）',
+        downloadHighFidelityClickPptx: '下載高保真點擊 PPTX',
         downloadAnchoredHybridPptx: '下載錨點動畫+定格 PPTX',
         downloadSegmentedPptx: '下載高清流暢動畫 PPTX',
         downloadHybridPptx: '下載動畫+定格混合 PPTX',
@@ -767,8 +771,9 @@ function renderAppHtml() {
         '<div class="action-group">' +
           '<div class="action-title"><span>' + t('downloadsTitle') + '</span></div>' +
           '<div class="link-row">' +
-            downloadLink(result.downloads.html, t('downloadHtml'), true) +
             downloadLink(result.downloads.recommendedPptx, t('downloadRecommendedPptx')) +
+            downloadLink(result.downloads.highFidelityClickPptx, t('downloadHighFidelityClickPptx')) +
+            downloadLink(result.downloads.html, t('downloadHtml'), true) +
             downloadLink(result.downloads.anchoredHybridPptx, t('downloadAnchoredHybridPptx')) +
             downloadLink(result.downloads.pptx, t('downloadPptx')) +
             downloadLink(result.downloads.segmentedPptx, t('downloadSegmentedPptx')) +

@@ -477,22 +477,28 @@ describe("product bundle workflow", () => {
 
     const manifest = JSON.parse(await readFile(path.join(bundleDir, "manifest.json"), "utf8")) as ProductBundleManifest;
     const report = JSON.parse(await readFile(path.join(bundleDir, "stage-anchor-report.json"), "utf8"));
+    const highFidelityClick = await parsePptxToIr(bundle.paths.highFidelityClickPptx);
     const anchored = await parsePptxToIr(bundle.paths.anchoredHybridPptx);
     const response = createProductApiResponse(bundle, "/demo/out/jobs/anchored-hybrid-job") as { downloads: Record<string, string | null>; recommendedPptx: string | null };
 
     assert.equal(manifest.artifacts.stageAnchorReport, "stage-anchor-report.json");
+    assert.equal(manifest.artifacts.highFidelityClickPptx, "high-fidelity-click.pptx");
     assert.equal(manifest.artifacts.anchoredHybridPptx, "anchored-hybrid.pptx");
-    assert.equal(manifest.artifacts.recommendedPptx, "anchored-hybrid.pptx");
-    assert.equal(manifest.productQa.recommendedKind, "anchored-hybrid-pptx");
+    assert.equal(manifest.artifacts.recommendedPptx, "high-fidelity-click.pptx");
+    assert.equal(manifest.productQa.recommendedKind, "high-fidelity-click-pptx");
     assert.equal(manifest.productQa.checks.hasStageAnchorReport, true);
+    assert.equal(manifest.productQa.checks.hasHighFidelityClickPptx, true);
     assert.equal(manifest.productQa.checks.hasAnchoredHybridPptx, true);
     assert.equal(report.status, "pass");
     assert.deepEqual(report.matches.map((match: { timeMs: number }) => match.timeMs), [0, 200, 300]);
+    assert.equal(highFidelityClick.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "media")).length, 2);
+    assert.equal(highFidelityClick.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "image")).length, 3);
     assert.equal(anchored.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "media")).length, 2);
     assert.equal(anchored.deck.slides.filter((slide) => slide.objects.some((object) => object.type === "image")).length, 3);
     assert.equal(response.downloads.stageAnchorReport, "/demo/out/jobs/anchored-hybrid-job/stage-anchor-report.json");
+    assert.equal(response.downloads.highFidelityClickPptx, "/demo/out/jobs/anchored-hybrid-job/high-fidelity-click.pptx");
     assert.equal(response.downloads.anchoredHybridPptx, "/demo/out/jobs/anchored-hybrid-job/anchored-hybrid.pptx");
-    assert.equal(response.recommendedPptx, "/demo/out/jobs/anchored-hybrid-job/anchored-hybrid.pptx");
+    assert.equal(response.recommendedPptx, "/demo/out/jobs/anchored-hybrid-job/high-fidelity-click.pptx");
   });
 
   test("creates stage anchors through the per-frame fallback extractor when ffmpeg is unavailable", async () => {
@@ -562,8 +568,9 @@ describe("product bundle workflow", () => {
     assert.ok(fallbackFrames.length > 3);
     assert.deepEqual(fallbackFrames.slice(0, 3), [0, 1, 2]);
     assert.equal(manifest.artifacts.stageAnchorReport, "stage-anchor-report.json");
+    assert.equal(manifest.artifacts.highFidelityClickPptx, "high-fidelity-click.pptx");
     assert.equal(manifest.artifacts.anchoredHybridPptx, "anchored-hybrid.pptx");
-    assert.equal(manifest.productQa.recommendedKind, "anchored-hybrid-pptx");
+    assert.equal(manifest.productQa.recommendedKind, "high-fidelity-click-pptx");
     assert.deepEqual(report.matches.map((match: { frame: number }) => match.frame), [0, 1, 2]);
   });
 
@@ -1056,6 +1063,8 @@ describe("product bundle workflow", () => {
     assert.match(source, /下載高清流暢動畫 PPTX/);
     assert.match(source, /下载推荐 PPTX/);
     assert.match(source, /下載推薦 PPTX/);
+    assert.match(source, /下载高清点击 PPTX/);
+    assert.match(source, /下載高保真點擊 PPTX/);
     assert.match(source, /下载锚点动画\+定格 PPTX/);
     assert.match(source, /下載錨點動畫\+定格 PPTX/);
     assert.match(source, /下载动画\+定格混合 PPTX/);
@@ -1065,6 +1074,7 @@ describe("product bundle workflow", () => {
     assert.match(source, /下载阶段锚点报告/);
     assert.match(source, /下載階段錨點報告/);
     assert.match(source, /downloadLink\(result\.downloads\.recommendedPptx, t\('downloadRecommendedPptx'\)\)/);
+    assert.match(source, /downloadLink\(result\.downloads\.highFidelityClickPptx, t\('downloadHighFidelityClickPptx'\)\)/);
     assert.match(source, /downloadLink\(result\.downloads\.anchoredHybridPptx, t\('downloadAnchoredHybridPptx'\)\)/);
     assert.match(source, /downloadLink\(result\.downloads\.segmentedPptx, t\('downloadSegmentedPptx'\)\)/);
     assert.match(source, /downloadLink\(result\.downloads\.hybridPptx, t\('downloadHybridPptx'\)\)/);
